@@ -474,12 +474,12 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     password = generatePassword(auth); // 16-byte session password
     const pwdFrame = buildSetPwd(password, g);
 
-    // Proven on real Max G3 (18:50:27 -> 18:51:06): the scooter holds SET_PWD
-    // (ctr=2) open for 39+ seconds waiting for the power button press and
-    // replies with ctr=2 (rc=0, 5A A5 00 04 3E 5C 01). Re-sending SET_PWD with
-    // incrementing counters (3,4,5) causes AUTH to go out at ctr=6 instead of
-    // ctr=3 — so send SET_PWD ONCE at ctr=2 and simply wait for the reply.
-    const pwdEnc = crypto.encrypt(pwdFrame);
+    // Send SET_PWD (ctr=2) and re-send the exact SAME encrypted frame every 2s
+    // (WITHOUT incrementing crypto.counter). That way:
+    //  • If a BLE writeWithoutResponse packet is dropped, the next retry lands.
+    //  • When the scooter replies rc=0 index=1 to ctr=2, AUTH is guaranteed to
+    //    go out immediately at ctr=3 (not ctr=6).
+    const pwdEnc = crypto.encrypt(pwdFrame); // counter is now 2
     onEvent({
       type: "info",
       msg: `  TX SET_PWD (ctr=${crypto.counter}, ${pwdEnc.length}B): ${bytesToHexSpace(pwdEnc)}`,
@@ -488,13 +488,14 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     await transport.send(pwdEnc);
 
     const deadline = Date.now() + 60000;
+    let lastSendTime = Date.now();
     let accepted = false;
 
     while (Date.now() < deadline) {
       if (transport._closed) {
         throw transport._closeReason || new Error("SET_PWD aborted: scooter disconnected");
       }
-      const rem = Math.min(5000, deadline - Date.now());
+      const rem = Math.min(2000, deadline - Date.now());
       if (rem <= 0) break;
 
       let e2;
@@ -502,7 +503,12 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
         e2 = await transport.recv(rem);
       } catch (err) {
         if (transport._closed) throw err;
-        continue; // Keep waiting silently without bumping the counter
+        if (Date.now() - lastSendTime >= 2000 && Date.now() < deadline) {
+          lastSendTime = Date.now();
+          onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD (ctr=2)" });
+          await transport.send(pwdEnc);
+        }
+        continue;
       }
 
       const [p2, rc2] = crypto.decrypt(e2);
