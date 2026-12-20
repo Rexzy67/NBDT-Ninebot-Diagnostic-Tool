@@ -498,6 +498,9 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
       await sleep(500);
     }
     onEvent({ type: "info", msg: "Password accepted!" });
+    onEvent({ type: "password", password, sn: snStr });
+    onEvent({ type: "info", msg: `  password: ${bytesToHex(password)}` });
+    await sleep(150);
   }
 
   // ── Phase 3: AUTH ──
@@ -507,6 +510,11 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
   let lastRc = null;
   for (const [label, k1, k2] of [["password+auth", password, auth], ["name+auth", btName, auth]]) {
     crypto.setKey(k1, k2);
+    const authEnc = crypto.encrypt(authFrame);
+    onEvent({
+      type: "info",
+      msg: `  TX AUTH [${label}] (${authEnc.length}B): ${bytesToHexSpace(authEnc)}`,
+    });
     onEvent({
       type: "frame",
       dir: "tx",
@@ -514,10 +522,10 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
       len: authFrame.length,
       label: `AUTH (${label})`,
     });
-    await transport.send(crypto.encrypt(authFrame));
+    await transport.send(authEnc);
     let e3;
     try {
-      e3 = await transport.recv(3000);
+      e3 = await transport.recv(4000);
     } catch (err) {
       if (transport._closed) throw err;
       onEvent({ type: "warn", msg: `AUTH: no reply with key ${label}` });
@@ -525,6 +533,10 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     }
     const [p3, rc3] = crypto.decrypt(e3);
     lastRc = rc3;
+    onEvent({
+      type: rc3 === 0 ? "info" : "warn",
+      msg: `  RX AUTH [${label}] (${e3.length}B, rc=${rc3}): ${bytesToHexSpace(p3)}`,
+    });
     onEvent({
       type: "frame",
       dir: "rx",

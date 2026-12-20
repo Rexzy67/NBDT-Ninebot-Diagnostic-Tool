@@ -3,7 +3,7 @@
 // are keyed by device serial/advertised name).
 
 const SESSIONS_KEY = "nbdt.sessions.v1";
-const PREFS_KEY = "nbdt.prefs.v1";
+const PREFS_KEY = "nbdt.prefs.v2";
 
 function getStore(storage) {
   if (storage) return storage;

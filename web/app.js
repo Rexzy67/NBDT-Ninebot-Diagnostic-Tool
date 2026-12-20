@@ -8,7 +8,7 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
-const BUILD_VERSION = "2026.12.20-r8";
+const BUILD_VERSION = "2026.12.20-r9";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
@@ -267,6 +267,17 @@ function onEvent(ev) {
     case "progress": log(`Reading ${ev.field}…`); break;
     case "frame": logFrame(ev); break;
     case "model": updateDetectedModel(ev.match, ev.source, ev.prefix); break;
+    case "password":
+      if (el.rememberPassword.checked && client.btName && ev.password) {
+        saveSession(client.btName, {
+          passwordHex: bytesToHexLocal(ev.password),
+          sn: ev.sn || null,
+          gen: client.gen,
+        });
+        renderSavedSessions();
+        log(`Saved accepted password for ${client.btName} to localStorage.`, "ok");
+      }
+      break;
     case "connected": log(`Connected to ${ev.btName} (${ev.gen}).`, "ok"); break;
     case "authenticated": log(`Authenticated. Serial: ${ev.serial}`, "ok"); break;
     default: break;
