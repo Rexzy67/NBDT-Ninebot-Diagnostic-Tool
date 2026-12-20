@@ -206,7 +206,9 @@ export class WebBleTransport {
     } else if (writeMode === "withoutResponse") {
       this._useWriteNoResponse = true;
     } else {
-      this._useWriteNoResponse = Boolean(props.writeWithoutResponse);
+      // Default to acknowledged writes (writeWithResponse) when supported for
+      // reliable multi-fragment delivery of SET_PWD (29B) and AUTH (27B).
+      this._useWriteNoResponse = !props.write && Boolean(props.writeWithoutResponse);
     }
   }
 
@@ -296,9 +298,14 @@ export class WebBleTransport {
       hex: bytesToHexSpace(d),
       len: d.length,
     });
-    for (let off = 0; off < d.length; off += fs) {
+    const totalChunks = Math.ceil(d.length / fs);
+    for (let off = 0, idx = 1; off < d.length; off += fs, idx++) {
       if (this._closed) throw this._closeReason || new Error("Transport closed");
       const chunk = d.subarray(off, off + fs);
+      this._onEvent({
+        type: "info",
+        msg: `  TX chunk ${idx}/${totalChunks} [${this.writeMode}] (${chunk.length}B): ${bytesToHexSpace(chunk)}`,
+      });
       if (this._useWriteNoResponse) {
         await this.writeChar.writeValueWithoutResponse(chunk);
       } else if (typeof this.writeChar.writeValueWithResponse === "function") {
@@ -487,9 +494,11 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD" });
     await transport.send(pwdEnc);
 
-    const deadline = Date.now() + 60000;
-    let lastSendTime = Date.now();
+    const setPwdStart = Date.now();
+    const deadline = setPwdStart + 60000;
+    let lastSendTime = setPwdStart;
     let accepted = false;
+    let retryNum = 0;
 
     while (Date.now() < deadline) {
       if (transport._closed) {
@@ -504,13 +513,17 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
       } catch (err) {
         if (transport._closed) throw err;
         if (Date.now() - lastSendTime >= 2000 && Date.now() < deadline) {
+          retryNum += 1;
           lastSendTime = Date.now();
+          const elapsed = ((Date.now() - setPwdStart) / 1000).toFixed(1);
+          onEvent({ type: "info", msg: `  TX SET_PWD retry #${retryNum} (+${elapsed}s, ctr=2)` });
           onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD (ctr=2)" });
           await transport.send(pwdEnc);
         }
         continue;
       }
 
+      const elapsed = ((Date.now() - setPwdStart) / 1000).toFixed(1);
       const [p2, rc2] = crypto.decrypt(e2);
       onEvent({
         type: "frame",
@@ -522,19 +535,27 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
       });
       onEvent({
         type: rc2 === 0 ? "info" : "warn",
-        msg: `  RX SET_PWD (${e2.length}B, rc=${rc2}): ${bytesToHexSpace(p2)}`,
+        msg: `  RX SET_PWD (+${elapsed}s, ${e2.length}B, rc=${rc2}): ${bytesToHexSpace(p2)}`,
       });
 
       if (rc2 !== 0) {
         onEvent({
           type: "warn",
-          msg: `  Ignored MAC mismatch (rc=${rc2}, wire: ${bytesToHexSpace(e2)}). Still waiting for power button confirmation...`,
+          msg: `  Ignored MAC mismatch (+${elapsed}s, rc=${rc2}, wire: ${bytesToHexSpace(e2)}).`,
         });
         continue;
       }
 
       const resp2 = parseFrame(p2);
-      if (!resp2 || resp2.cmd !== CMD_SET_PWD) {
+      if (!resp2) {
+        onEvent({ type: "warn", msg: `  Could not parse SET_PWD frame (+${elapsed}s).` });
+        continue;
+      }
+      onEvent({
+        type: "info",
+        msg: `  Parsed SET_PWD: board=0x${resp2.board_id.toString(16)} cmd=0x${resp2.cmd.toString(16)} index=${resp2.index} len=${resp2.length}`,
+      });
+      if (resp2.cmd !== CMD_SET_PWD) {
         onEvent({ type: "warn", msg: "  Ignored non-SET_PWD frame during pairing wait." });
         continue;
       }
