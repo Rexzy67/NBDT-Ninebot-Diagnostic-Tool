@@ -35,11 +35,15 @@ export const GATT_DEVICE_NAME = "00002a00-0000-1000-8000-00805f9b34fb";
 
 const OPTIONAL_SERVICES = [NB_SERVICE, NORDIC_SERVICE, GENERIC_ACCESS];
 
+// Ninebot/Segway manufacturer-specific company IDs (from segway_ble_client.py)
+// in both byte orders.
+export const NINEBOT_MFR_IDS = Object.freeze([20034, 20035, 16974, 16975]);
+
 // Device picker filters — Web Bluetooth namePrefix matching is case-sensitive,
-// so include X3 SN prefixes, common Ninebot/Segway prefixes, and both service
-// UUIDs. Web Bluetooth cannot passively list devices, so the user picks.
-export const DEVICE_FILTERS = [
-  { namePrefix: "1CG" },      // Max G3 SN prefix
+// so include X3 SN prefixes, common Ninebot/Segway prefixes, both service UUIDs,
+// and Ninebot manufacturer IDs.
+export const DEVICE_FILTERS_BASE = [
+  { namePrefix: "1CG" },      // Max G3 SN prefix (e.g. 1CGBF2620C0838)
   { namePrefix: "1K1" },      // ZT3 Pro SN prefix
   { namePrefix: "1EF" },      // F3 / F3 Pro SN prefix
   { namePrefix: "S1D" },
@@ -53,6 +57,13 @@ export const DEVICE_FILTERS = [
   { namePrefix: "F3" },
   { services: [NB_SERVICE] },
   { services: [NORDIC_SERVICE] },
+];
+
+export const DEVICE_FILTERS = [
+  ...DEVICE_FILTERS_BASE,
+  ...NINEBOT_MFR_IDS.map((companyIdentifier) => ({
+    manufacturerData: [{ companyIdentifier }],
+  })),
 ];
 
 // ---------------------------------------------------------------------------
@@ -91,10 +102,27 @@ export async function requestScooter({ acceptAll = false } = {}) {
       "Web Bluetooth is not available. Use Chrome on Android (or desktop Chrome/Edge) over HTTPS."
     );
   }
-  const options = acceptAll
-    ? { acceptAllDevices: true, optionalServices: OPTIONAL_SERVICES }
-    : { filters: DEVICE_FILTERS, optionalServices: OPTIONAL_SERVICES };
-  return navigator.bluetooth.requestDevice(options);
+  if (acceptAll) {
+    return navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: OPTIONAL_SERVICES,
+    });
+  }
+  try {
+    return await navigator.bluetooth.requestDevice({
+      filters: DEVICE_FILTERS,
+      optionalServices: OPTIONAL_SERVICES,
+    });
+  } catch (e) {
+    // Fallback for browsers that reject manufacturerData filters
+    if (e && e.name === "TypeError") {
+      return navigator.bluetooth.requestDevice({
+        filters: DEVICE_FILTERS_BASE,
+        optionalServices: OPTIONAL_SERVICES,
+      });
+    }
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------

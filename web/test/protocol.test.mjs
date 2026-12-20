@@ -25,7 +25,10 @@ import {
   SUPPORTED_HW_IDS, SN_PREFIXES, findDevice, resolveRoles,
   listProfiles, matchModelBySn, setBoardsCache,
 } from "../boards.js";
-import { WebBleTransport, handshake, sendAndRecvFrame, asciiBytes } from "../ble.js";
+import {
+  DEVICE_FILTERS, NINEBOT_MFR_IDS, ScooterClient,
+  WebBleTransport, handshake, sendAndRecvFrame, asciiBytes,
+} from "../ble.js";
 import {
   hexToBytes, bytesToHexLocal, loadPrefs, savePrefs,
   saveSession, loadSession, listSessions, deleteSession, clearAllSessions,
@@ -171,6 +174,39 @@ await test("boards/X3-only profiles exclude E3 and match all 16 SN prefixes", ()
   // Unknown / unsupported SN
   assert.equal(matchModelBySn("S1DE300000001"), null);
   assert.equal(matchModelBySn("XXXX1234567890"), null);
+
+  // Exact real-world Max G3 DE serial number
+  const realMaxG3 = matchModelBySn("1CGBF2620C0838", devices);
+  assert.equal(realMaxG3?.model, "Max G3");
+  assert.equal(realMaxG3?.region, "DE");
+  assert.equal(realMaxG3?.speed, "20 km/h");
+  assert.equal(realMaxG3?.hw, "258");
+
+  // Picker filters cover 1CGBF2620C0838 and all Ninebot manufacturer IDs
+  assert.ok(DEVICE_FILTERS.some((f) => f.namePrefix && "1CGBF2620C0838".startsWith(f.namePrefix)));
+  for (const cid of NINEBOT_MFR_IDS) {
+    assert.ok(DEVICE_FILTERS.some((f) => f.manufacturerData?.[0]?.companyIdentifier === cid));
+  }
+});
+
+await test("client/busy flag resets cleanly even after connect failure", async () => {
+  const client = new ScooterClient();
+  client.device = {
+    name: "1CGBF2620C0838",
+    id: "mock-id",
+    gatt: {
+      async connect() {
+        throw new Error("Simulated GATT error");
+      },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  await assert.rejects(() => client.connect({ gen: "gen3", boardsMap: devices }), /Simulated GATT error/);
+  assert.equal(client.busy, false);
+  // Retrying connect must NOT throw "Another operation is in progress"
+  await assert.rejects(() => client.connect({ gen: "gen3", boardsMap: devices }), /Simulated GATT error/);
+  assert.equal(client.busy, false);
 });
 
 // --- WebBleTransport ---

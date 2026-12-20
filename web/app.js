@@ -8,6 +8,7 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
+const BUILD_VERSION = "2026.12.20-r3";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
@@ -381,6 +382,9 @@ async function doConnect(acceptAll) {
 
     log(acceptAll ? "Requesting any device…" : "Requesting scooter…");
     await client.request({ acceptAll });
+    if (client.device) {
+      log(`Picked BLE device: name="${client.device.name || "(none)"}" id="${client.device.id || "?"}"`);
+    }
     await client.connect({ gen, boardsMap, onEvent });
     const saved = loadSession(client.btName);
     if (saved && saved.passwordHex) {
@@ -521,4 +525,4 @@ checkCompat();
 renderSavedSessions();
 updateStatus();
 initBoards();
-log("Ready. Tap “Connect scooter” — your X3 model will be auto-detected from its serial number.");
+log(`NBDT build ${BUILD_VERSION} ready. Tap “Connect scooter” — your X3 model will be auto-detected from its serial number.`);
