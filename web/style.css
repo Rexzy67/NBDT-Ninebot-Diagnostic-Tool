@@ -64,15 +64,45 @@ section {
 }
 
 .row { margin: 0.4rem 0; }
-.row.buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.row.buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.row.buttons.compact { margin: 0; gap: 0.35rem; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+@media (max-width: 560px) { .grid-2 { grid-template-columns: 1fr; } }
+
+.section-head, .subpanel-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  margin-bottom: 0.4rem;
+}
+.section-head h2 { margin: 0; }
+
+.subpanel {
+  margin-top: 0.75rem; padding-top: 0.65rem;
+  border-top: 1px solid var(--border);
+}
+
+.mono-small {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  word-break: break-word;
+}
+.warn-note { color: var(--warn); font-size: 0.82rem; margin-top: 0.25rem; }
 
 label { display: block; margin: 0.4rem 0; font-size: 0.9rem; color: var(--muted); }
-select, input {
-  margin-left: 0.4rem; padding: 0.5rem 0.6rem; border-radius: 8px;
-  border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
-  font-size: 1rem;
+label.checkbox-row {
+  display: flex; align-items: center; gap: 0.5rem;
+  color: var(--text); margin-top: 0.65rem; cursor: pointer;
 }
-input[type="number"] { width: 6rem; }
+label.checkbox-row input[type="checkbox"] {
+  margin: 0; width: 1.05rem; height: 1.05rem;
+}
+select, input[type="number"], input[type="text"] {
+  display: block; width: 100%; margin: 0.3rem 0 0;
+  padding: 0.5rem 0.6rem; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+  font-size: 0.95rem;
+}
+input[type="number"] { width: 6.5rem; }
+input[type="text"] { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.85rem; }
 
 button {
   padding: 0.7rem 1rem; min-height: 44px;
@@ -80,6 +110,7 @@ button {
   background: var(--panel-2); color: var(--text);
   font-size: 1rem; cursor: pointer;
 }
+button.small { min-height: 32px; padding: 0.25rem 0.6rem; font-size: 0.82rem; border-radius: 7px; }
 button:active { transform: translateY(1px); }
 button:disabled { color: var(--muted); cursor: not-allowed; opacity: 0.6; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
@@ -92,26 +123,41 @@ summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
 .muted { color: var(--muted); }
 .error { color: var(--err); white-space: pre-wrap; margin-top: 0.5rem; }
 
-#info-area table { border-collapse: collapse; margin-top: 0.5rem; width: 100%; }
-#info-area td, #info-area th {
+#info-area table, #telemetry-area table { border-collapse: collapse; margin-top: 0.6rem; width: 100%; }
+#info-area td, #info-area th, #telemetry-area td, #telemetry-area th {
   border: 1px solid var(--border); padding: 0.4rem 0.6rem; text-align: left; font-size: 0.92rem;
 }
-#info-area th { color: var(--muted); font-weight: 600; width: 42%; }
+#info-area th, #telemetry-area th { color: var(--muted); font-weight: 600; width: 42%; }
+#telemetry-area h3 { font-size: 0.95rem; margin: 0.85rem 0 0.2rem; color: var(--text); }
+
+.session-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  padding: 0.4rem 0.55rem; margin: 0.35rem 0;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+  font-size: 0.84rem;
+}
+.session-meta { color: var(--muted); font-size: 0.78rem; }
 
 #connection-status, #auth-status { font-size: 0.95rem; margin: 0.2rem 0; }
 
-#log-area {
+#log-area, #frame-area {
   max-height: 280px; overflow-y: auto;
   background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
-  padding: 0.6rem; font-size: 0.8rem; white-space: pre-wrap;
+  padding: 0.6rem; font-size: 0.8rem; white-space: pre-wrap; word-break: break-word;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   margin: 0;
 }
+#frame-area { max-height: 260px; margin-top: 0.45rem; font-size: 0.75rem; }
 .log-time { color: var(--muted); }
 .log-info { color: var(--text); }
 .log-warn { color: var(--warn); }
 .log-error { color: var(--err); }
 .log-prompt { color: var(--prompt); font-weight: 700; }
 .log-ok { color: var(--ok); }
+.frame-tx { color: #79b8ff; }
+.frame-rx { color: #54d18c; }
+.frame-tx-wire { color: #b392f0; }
+.frame-notify { color: #f2c14e; }
+.frame-bad { color: var(--err); font-weight: 600; }
 
 footer { padding: 1rem 1rem 2rem; font-size: 0.8rem; }

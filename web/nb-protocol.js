@@ -36,27 +36,46 @@ export const CMD_SET_PWD = 0x5c;
 export const CMD_AUTH = 0x5d;
 
 // Board IDs (mutable so setBoards can retarget per model; default = E125S)
-export let BOARD_DIS = 0x01;
-export let BOARD_BLE = 0x04;
-export let BOARD_VCU = 0x09;
-export let BOARD_MCU = 0x20;
-export let BOARD_BMS1 = 0x22;
-export let BOARD_BMS2 = 0x23;
-export let BOARD_HEP = 0x28;
+export const DEFAULT_BOARDS = Object.freeze({
+  dis: 0x01,
+  ble: 0x04,
+  vcu: 0x09,
+  mcu: 0x20,
+  bms1: 0x22,
+  bms2: 0x23,
+  hep: 0x28,
+});
+
+export let BOARD_DIS = DEFAULT_BOARDS.dis;
+export let BOARD_BLE = DEFAULT_BOARDS.ble;
+export let BOARD_VCU = DEFAULT_BOARDS.vcu;
+export let BOARD_MCU = DEFAULT_BOARDS.mcu;
+export let BOARD_BMS1 = DEFAULT_BOARDS.bms1;
+export let BOARD_BMS2 = DEFAULT_BOARDS.bms2;
+export let BOARD_HEP = DEFAULT_BOARDS.hep;
 
 // DIS dashboard registers (target 0x01)
 export const REG_SN = 0x10;
+export const REG_ALARM = 0x1c;
 export const REG_LEFT_MILEAGE = 0x25;
 export const REG_SPEED = 0x26;
+export const REG_TIME_FULL = 0x39;
+export const REG_RATED_SPEED = 0x48;
 export const REG_LIMIT_SPEED = 0x93;
 export const REG_WARN = 0x75;
+export const REG_BOOL = 0xb2;
 export const REG_BOOL2 = 0xaa;
 export const REG_BATTERY = 0xb5;
+export const REG_MILEAGE = 0xb7;
+export const REG_SINGLE_MILEAGE = 0xb9;
+export const REG_RUNNING_TIME = 0xba;
+export const REG_POWER = 0xbd;
 
 // DIS version registers
 export const REG_DIS_VERSION = 0x1a;
 export const REG_MCU_VERSION = 0x28;
 export const REG_BMS1_VERSION = 0x30;
+export const REG_BMS2_VERSION = 0x31;
 export const REG_ECU_VERSION = 0x4c;
 
 // VCU registers (target 0x09)
@@ -66,12 +85,17 @@ export const REG_ECU_PN = 0x28;
 // BLE registers (target 0x04)
 export const REG_BLE_VERSION = 0x68;
 
+// BMS registers (target 0x22 / 0x23)
+export const REG_VOLTAGE = 0x1a;
+export const REG_BMS_CYCLE_COUNT = 0x1b;
+export const REG_BMS_SOC = 0x32;
+
 export function normGen(gen) {
   return gen === "gen3" ? "gen3" : "gen2";
 }
 
 // Override board targets for a specific model (roles: dis, ble, vcu, mcu,
-// bms1, bms2, hep). Mirrors nb_protocol.set_boards. Not used in Phase 1.
+// bms1, bms2, hep). Mirrors nb_protocol.set_boards.
 export function setBoards(roles = {}) {
   if (roles.dis != null) BOARD_DIS = roles.dis;
   if (roles.ble != null) BOARD_BLE = roles.ble;
@@ -80,6 +104,28 @@ export function setBoards(roles = {}) {
   if (roles.bms1 != null) BOARD_BMS1 = roles.bms1;
   if (roles.bms2 != null) BOARD_BMS2 = roles.bms2;
   if (roles.hep != null) BOARD_HEP = roles.hep;
+}
+
+export function resetBoards() {
+  BOARD_DIS = DEFAULT_BOARDS.dis;
+  BOARD_BLE = DEFAULT_BOARDS.ble;
+  BOARD_VCU = DEFAULT_BOARDS.vcu;
+  BOARD_MCU = DEFAULT_BOARDS.mcu;
+  BOARD_BMS1 = DEFAULT_BOARDS.bms1;
+  BOARD_BMS2 = DEFAULT_BOARDS.bms2;
+  BOARD_HEP = DEFAULT_BOARDS.hep;
+}
+
+export function getBoards() {
+  return {
+    dis: BOARD_DIS,
+    ble: BOARD_BLE,
+    vcu: BOARD_VCU,
+    mcu: BOARD_MCU,
+    bms1: BOARD_BMS1,
+    bms2: BOARD_BMS2,
+    hep: BOARD_HEP,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +162,7 @@ export function parseFrame(decrypted) {
   if (b[0] !== SYNC1 || !VALID_SYNC2.includes(b[1])) return null;
   if (b[4] !== BT_ID) return null;
   const length = b[2];
+  if (b.length < 7 + length) return null;
   return {
     length,
     board_id: b[3],
@@ -157,17 +204,35 @@ export function buildAuth(sn, gen = "gen2") {
 // Identification readers (Phase 1 info)
 // ---------------------------------------------------------------------------
 
+// Version registers are all mirrored on BOARD_DIS (except BLE version on
+// BOARD_BLE) — matches backend/vendor/nb_protocol.py verbatim.
 export const buildReadSn = (gen = "gen2") => buildRead(BOARD_DIS, REG_SN, 14, gen);
 export const buildReadEcuPn = (gen = "gen2") => buildRead(BOARD_VCU, REG_ECU_PN, 14, gen);
 export const buildReadDisVersion = (gen = "gen2") => buildRead(BOARD_DIS, REG_DIS_VERSION, 2, gen);
-export const buildReadMcuVersion = (gen = "gen2") => buildRead(BOARD_MCU, REG_MCU_VERSION, 2, gen);
+export const buildReadMcuVersion = (gen = "gen2") => buildRead(BOARD_DIS, REG_MCU_VERSION, 2, gen);
 export const buildReadBleVersion = (gen = "gen2") => buildRead(BOARD_BLE, REG_BLE_VERSION, 2, gen);
 export const buildReadEcuVersion = (gen = "gen2") => buildRead(BOARD_DIS, REG_ECU_VERSION, 2, gen);
-export const buildReadBms1Version = (gen = "gen2") => buildRead(BOARD_BMS1, REG_BMS1_VERSION, 2, gen);
+export const buildReadBms1Version = (gen = "gen2") => buildRead(BOARD_DIS, REG_BMS1_VERSION, 2, gen);
+export const buildReadBms2Version = (gen = "gen2") => buildRead(BOARD_DIS, REG_BMS2_VERSION, 2, gen);
 
-// A few live dashboard reads, handy for quick on-device checks.
+// Read-only dashboard / telemetry reads (ported from nb_protocol.py)
+export const buildReadMainPower = (gen = "gen2") => buildRead(BOARD_VCU, REG_MAIN_POWER, 2, gen);
 export const buildReadBattery = (gen = "gen2") => buildRead(BOARD_DIS, REG_BATTERY, 2, gen);
 export const buildReadSpeedLive = (gen = "gen2") => buildRead(BOARD_DIS, REG_SPEED, 2, gen);
+export const buildReadLeftMileage = (gen = "gen2") => buildRead(BOARD_DIS, REG_LEFT_MILEAGE, 2, gen);
+export const buildReadSpeedLimit = (gen = "gen2") => buildRead(BOARD_DIS, REG_LIMIT_SPEED, 2, gen);
+export const buildReadRatedSpeed = (gen = "gen2") => buildRead(BOARD_DIS, REG_RATED_SPEED, 2, gen);
+export const buildReadMileage = (gen = "gen2") => buildRead(BOARD_DIS, REG_MILEAGE, 4, gen);
+export const buildReadSingleMileage = (gen = "gen2") => buildRead(BOARD_DIS, REG_SINGLE_MILEAGE, 2, gen);
+export const buildReadRunningTime = (gen = "gen2") => buildRead(BOARD_DIS, REG_RUNNING_TIME, 2, gen);
+export const buildReadPower = (gen = "gen2") => buildRead(BOARD_DIS, REG_POWER, 2, gen);
+export const buildReadAlarm = (gen = "gen2") => buildRead(BOARD_DIS, REG_ALARM, 2, gen);
+export const buildReadTimeFull = (gen = "gen2") => buildRead(BOARD_DIS, REG_TIME_FULL, 2, gen);
+export const buildReadBool = (gen = "gen2") => buildRead(BOARD_DIS, REG_BOOL, 2, gen);
+export const buildReadBool2 = (gen = "gen2") => buildRead(BOARD_DIS, REG_BOOL2, 2, gen);
+export const buildReadVoltage = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_VOLTAGE, 2, gen);
+export const buildReadCycleCount = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_BMS_CYCLE_COUNT, 2, gen);
+export const buildReadBmsSoc = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_BMS_SOC, 2, gen);
 
 // ---------------------------------------------------------------------------
 // Version formatting (matches segway_ble_client.fmt_version)

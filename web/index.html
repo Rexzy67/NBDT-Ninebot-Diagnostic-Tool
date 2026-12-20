@@ -11,10 +11,9 @@
   <header>
     <h1>NBDT <span class="sub">Ninebot Diagnostic Tool</span></h1>
     <p class="hint">
-      Phase&nbsp;1 test interface — runs entirely in your browser via Web Bluetooth.
-      No server. Discovery → Connect → Authenticate → Information. Make sure the
-      scooter is powered on; you may be asked to press its power button during
-      authentication.
+      Runs entirely in your browser via Web Bluetooth. No server required.
+      Discovery → Connect → Authenticate → Diagnostics. Make sure the scooter is
+      powered on; you may be asked to press its power button during authentication.
     </p>
   </header>
 
@@ -24,8 +23,8 @@
   <main>
     <section>
       <h2>1. Connect</h2>
-      <p class="hint">Web Bluetooth can't list nearby devices — tap Connect and pick your scooter from the browser's picker.</p>
-      <div class="row">
+      <p class="hint">Web Bluetooth can't passively list nearby devices — tap Connect and pick your scooter from the browser's picker.</p>
+      <div class="row grid-2">
         <label>
           Protocol
           <select id="protocol">
@@ -33,31 +32,67 @@
             <option value="gen3">gen3 (newer)</option>
           </select>
         </label>
+        <label>
+          Scooter model (board map)
+          <select id="board-profile">
+            <option value="">Default (E125S layout)</option>
+          </select>
+        </label>
       </div>
+      <div id="board-roles" class="hint mono-small">Roles: dis=0x01, ble=0x04, vcu=0x09, mcu=0x20, bms1=0x22, bms2=0x23, hep=0x28</div>
       <div class="row buttons">
         <button id="btn-connect" class="primary">Connect scooter</button>
         <button id="btn-connect-any" class="ghost" title="Show all Bluetooth devices (troubleshooting)">Any device…</button>
         <button id="btn-disconnect" disabled>Disconnect</button>
       </div>
       <details>
-        <summary>Advanced</summary>
-        <label>
-          Write fragment size (bytes)
-          <input id="fragment-size" type="number" min="20" max="512" value="20" />
-        </label>
-        <p class="hint">If authentication times out on SET_PWD/AUTH (frames over one Bluetooth packet), raise this toward your negotiated MTU (e.g. 180).</p>
+        <summary>Advanced &amp; saved scooters</summary>
+        <div class="row">
+          <label>
+            Write fragment size (bytes)
+            <input id="fragment-size" type="number" min="20" max="512" value="20" />
+          </label>
+          <p class="hint">If authentication times out on SET_PWD/AUTH (frames over one Bluetooth packet), raise this toward your negotiated MTU (e.g. 180).</p>
+        </div>
+        <div id="saved-sessions-wrap" class="subpanel">
+          <div class="subpanel-head">
+            <strong>Saved scooters</strong>
+            <button id="btn-clear-sessions" class="small ghost" type="button">Clear all</button>
+          </div>
+          <div id="saved-sessions" class="hint">No saved scooters yet.</div>
+        </div>
       </details>
     </section>
 
     <section>
       <h2>2. Authenticate</h2>
-      <button id="btn-auth" disabled>Authenticate</button>
+      <div class="row buttons">
+        <button id="btn-auth" disabled>Authenticate</button>
+        <button id="btn-forget-pwd" class="ghost" disabled title="Remove saved password for the connected scooter">Forget saved password</button>
+      </div>
+      <label class="checkbox-row">
+        <input id="remember-password" type="checkbox" />
+        <span>Remember derived password on this device (<code>localStorage</code>)</span>
+      </label>
+      <p class="hint warn-note">Security note: saved passwords are stored unencrypted in this browser's storage. Only enable on a personal device.</p>
+      <details>
+        <summary>Manual password override (optional)</summary>
+        <label>
+          16-byte hex password (32 hex chars)
+          <input id="manual-password" type="text" placeholder="e.g. 00112233445566778899aabbccddeeff" autocomplete="off" spellcheck="false" />
+        </label>
+        <p class="hint">Leave blank to use the saved password (if any) or generate a new one via the power-button pairing prompt.</p>
+      </details>
     </section>
 
     <section>
-      <h2>3. Information</h2>
-      <button id="btn-info" disabled>Retrieve scooter information</button>
+      <h2>3. Diagnostics (read-only)</h2>
+      <div class="row buttons">
+        <button id="btn-info" disabled>Retrieve scooter info</button>
+        <button id="btn-telemetry" disabled>Read live telemetry</button>
+      </div>
       <div id="info-area" class="muted">No information retrieved yet.</div>
+      <div id="telemetry-area" class="muted" hidden></div>
     </section>
 
     <section>
@@ -68,8 +103,25 @@
     </section>
 
     <section>
-      <h2>Event log</h2>
+      <div class="section-head">
+        <h2>Event log</h2>
+        <div class="row buttons compact">
+          <button id="btn-copy-log" class="small ghost" type="button">Copy log</button>
+          <button id="btn-clear-log" class="small ghost" type="button">Clear</button>
+        </div>
+      </div>
       <pre id="log-area"></pre>
+    </section>
+
+    <section>
+      <details id="debug-details">
+        <summary>Protocol debug — raw frames (<span id="frame-count">0</span>)</summary>
+        <div class="row buttons compact" style="margin-top: 0.5rem;">
+          <button id="btn-copy-frames" class="small ghost" type="button">Copy frames</button>
+          <button id="btn-clear-frames" class="small ghost" type="button">Clear</button>
+        </div>
+        <pre id="frame-area"></pre>
+      </details>
     </section>
   </main>
 

@@ -1,29 +1,59 @@
 // app.js — UI wiring for the NBDT Web Bluetooth build. No build step.
 
 import { ScooterClient, webBluetoothSupported } from "./ble.js";
-
-const client = new ScooterClient();
+import { loadBoards, findDevice, listProfiles, resolveRoles, describeRoles } from "./boards.js";
+import { DEFAULT_BOARDS } from "./nb-protocol.js";
+import {
+  loadPrefs, savePrefs, listSessions, loadSession, saveSession,
+  deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
+} from "./storage.js";
 
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
+  boardProfile: $("board-profile"),
+  boardRoles: $("board-roles"),
   fragmentSize: $("fragment-size"),
+  rememberPassword: $("remember-password"),
+  manualPassword: $("manual-password"),
+  savedSessions: $("saved-sessions"),
+  btnClearSessions: $("btn-clear-sessions"),
   btnConnect: $("btn-connect"),
   btnConnectAny: $("btn-connect-any"),
   btnDisconnect: $("btn-disconnect"),
   btnAuth: $("btn-auth"),
+  btnForgetPwd: $("btn-forget-pwd"),
   btnInfo: $("btn-info"),
+  btnTelemetry: $("btn-telemetry"),
+  btnCopyLog: $("btn-copy-log"),
+  btnClearLog: $("btn-clear-log"),
+  btnCopyFrames: $("btn-copy-frames"),
+  btnClearFrames: $("btn-clear-frames"),
+  frameCount: $("frame-count"),
   connStatus: $("connection-status"),
   authStatus: $("auth-status"),
   errorArea: $("error-area"),
   infoArea: $("info-area"),
+  telemetryArea: $("telemetry-area"),
   logArea: $("log-area"),
+  frameArea: $("frame-area"),
   compatBanner: $("compat-banner"),
   promptBanner: $("prompt-banner"),
 };
 
+let boardsMap = {};
+let frameCounter = 0;
+
+const client = new ScooterClient({
+  onDisconnected: () => {
+    log("Scooter disconnected.", "warn");
+    hidePrompt();
+    updateStatus();
+  },
+});
+
 // ---------------------------------------------------------------------------
-// Logging / status / banners
+// Logging / status / banners / raw frame trace
 // ---------------------------------------------------------------------------
 
 function now() {
@@ -36,6 +66,37 @@ function log(line, level = "info") {
   span.textContent = `[${now()}] ${line}\n`;
   el.logArea.appendChild(span);
   el.logArea.scrollTop = el.logArea.scrollHeight;
+}
+
+const MAX_FRAMES = 400;
+function logFrame(ev) {
+  frameCounter += 1;
+  el.frameCount.textContent = String(frameCounter);
+  const span = document.createElement("span");
+  const bad = ev.rc != null && ev.rc !== 0;
+  span.className = bad ? "frame-bad" : `frame-${ev.dir}`;
+  const tag = ev.dir.toUpperCase().padEnd(7);
+  const label = ev.label ? ` ${ev.label}` : "";
+  const rc = ev.rc != null ? ` rc=${ev.rc}` : "";
+  span.textContent = `[${now()}] ${tag}${label} (${ev.len}B${rc}): ${ev.hex}\n`;
+  el.frameArea.appendChild(span);
+  while (el.frameArea.childNodes.length > MAX_FRAMES) {
+    el.frameArea.removeChild(el.frameArea.firstChild);
+  }
+  el.frameArea.scrollTop = el.frameArea.scrollHeight;
+}
+
+async function copyText(text, label) {
+  if (!text.trim()) {
+    log(`Nothing to copy (${label}).`, "warn");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    log(`Copied ${label} to clipboard.`, "ok");
+  } catch (_) {
+    log(`Could not access clipboard for ${label}. Select and copy manually.`, "warn");
+  }
 }
 
 function showError(msg) {
@@ -64,17 +125,14 @@ function handleError(e, ctx) {
   showError(msg);
 }
 
-function setBusy(busy) {
-  client.busy = busy;
-  updateStatus();
-}
-
 function updateStatus() {
   const c = client;
   el.connStatus.textContent = c.connected
     ? `Connection: connected to ${c.btName || "device"} (${c.gen})`
     : "Connection: disconnected";
-  el.authStatus.textContent = c.authenticated ? "Authentication: authenticated" : "Authentication: not authenticated";
+  el.authStatus.textContent = c.authenticated
+    ? "Authentication: authenticated"
+    : "Authentication: not authenticated";
   el.authStatus.style.color = c.authenticated ? "var(--ok)" : "";
 
   const supported = webBluetoothSupported() && window.isSecureContext;
@@ -83,20 +141,116 @@ function updateStatus() {
   el.btnDisconnect.disabled = !c.connected || c.busy;
   el.btnAuth.disabled = !c.connected || c.authenticated || c.busy;
   el.btnInfo.disabled = !c.connected || !c.authenticated || c.busy;
+  el.btnTelemetry.disabled = !c.connected || !c.authenticated || c.busy;
+
+  const saved = c.btName ? loadSession(c.btName) : null;
+  el.btnForgetPwd.disabled = !saved || !saved.passwordHex || c.busy;
+}
+
+function setBusy(busy) {
+  client.busy = busy;
+  updateStatus();
 }
 
 function checkCompat() {
   const issues = [];
   if (!window.isSecureContext) {
-    issues.push("This page is not a secure context. Web Bluetooth requires HTTPS — open the GitHub Pages URL (not a local file or http:// LAN address).");
+    issues.push(
+      "This page is not a secure context. Web Bluetooth requires HTTPS — open the GitHub Pages URL (not a local file or http:// LAN address)."
+    );
   }
   if (!webBluetoothSupported()) {
-    issues.push("Web Bluetooth is not supported in this browser. Use Chrome on Android, or desktop Chrome/Edge.");
+    issues.push(
+      "Web Bluetooth is not supported in this browser. Use Chrome on Android, or desktop Chrome/Edge."
+    );
   }
   if (issues.length) {
     el.compatBanner.hidden = false;
     el.compatBanner.className = "banner error";
     el.compatBanner.textContent = issues.join(" ");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Board profiles + saved sessions UI
+// ---------------------------------------------------------------------------
+
+function selectedBoardRoles() {
+  const hw = el.boardProfile.value;
+  if (!hw) return null;
+  const match = findDevice(hw, boardsMap);
+  return match ? resolveRoles(match.entry.modules || {}) : null;
+}
+
+function updateBoardRolePreview() {
+  const roles = selectedBoardRoles();
+  const effective = { ...DEFAULT_BOARDS, ...(roles || {}) };
+  el.boardRoles.textContent = roles
+    ? `Roles: ${describeRoles(effective)}`
+    : `Roles (E125S default): ${describeRoles(DEFAULT_BOARDS)}`;
+}
+
+async function initBoards() {
+  try {
+    boardsMap = await loadBoards("./boards.json");
+    const profiles = listProfiles(boardsMap, { models: ["scooter", "motor", "assisted_ebike"] });
+    const frag = document.createDocumentFragment();
+    for (const p of profiles) {
+      const opt = document.createElement("option");
+      opt.value = p.hw;
+      opt.textContent = `${p.name} (ID ${p.hw})`;
+      frag.appendChild(opt);
+    }
+    el.boardProfile.appendChild(frag);
+    const prefs = loadPrefs();
+    if (prefs.profile && el.boardProfile.querySelector(`option[value="${CSS.escape(prefs.profile)}"]`)) {
+      el.boardProfile.value = prefs.profile;
+    }
+    updateBoardRolePreview();
+    log(`Loaded ${profiles.length} scooter/motor board profiles from boards.json.`);
+  } catch (e) {
+    log(`Could not load boards.json (${e.message}) — using default E125S layout.`, "warn");
+  }
+}
+
+function renderSavedSessions() {
+  const sessions = listSessions();
+  if (!sessions.length) {
+    el.savedSessions.className = "hint";
+    el.savedSessions.textContent = "No saved scooters yet.";
+    return;
+  }
+  el.savedSessions.className = "";
+  el.savedSessions.innerHTML = "";
+  for (const s of sessions) {
+    const row = document.createElement("div");
+    row.className = "session-item";
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.textContent = `${s.btName} (${s.gen || "gen2"})`;
+    const meta = document.createElement("div");
+    meta.className = "session-meta";
+    const parts = [];
+    if (s.sn) parts.push(`SN: ${s.sn}`);
+    parts.push(s.passwordHex ? "password saved" : "no password");
+    if (s.updatedAt) parts.push(new Date(s.updatedAt).toLocaleDateString());
+    meta.textContent = parts.join(" · ");
+    info.appendChild(title);
+    info.appendChild(meta);
+
+    const btn = document.createElement("button");
+    btn.className = "small ghost";
+    btn.type = "button";
+    btn.textContent = "Forget";
+    btn.addEventListener("click", () => {
+      deleteSession(s.btName);
+      renderSavedSessions();
+      updateStatus();
+      log(`Removed saved session for ${s.btName}.`);
+    });
+    row.appendChild(info);
+    row.appendChild(btn);
+    el.savedSessions.appendChild(row);
   }
 }
 
@@ -111,6 +265,7 @@ function onEvent(ev) {
     case "error": log(ev.msg, "error"); showError(ev.msg); break;
     case "prompt": showPrompt(ev.msg); log(ev.msg, "prompt"); break;
     case "progress": log(`Reading ${ev.field}…`); break;
+    case "frame": logFrame(ev); break;
     case "connected": log(`Connected to ${ev.btName} (${ev.gen}).`, "ok"); break;
     case "authenticated": log(`Authenticated. Serial: ${ev.serial}`, "ok"); break;
     default: break;
@@ -118,11 +273,19 @@ function onEvent(ev) {
 }
 
 // ---------------------------------------------------------------------------
-// Info rendering
+// Info & telemetry rendering
 // ---------------------------------------------------------------------------
 
 function esc(s) {
   return String(s == null ? "?" : s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+
+function renderTable(rows) {
+  return (
+    "<table><tbody>" +
+    rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join("") +
+    "</tbody></table>"
+  );
 }
 
 function renderInfo(info) {
@@ -134,15 +297,55 @@ function renderInfo(info) {
     ["MCU version", id.mcu_version],
     ["BLE version", id.ble_version],
     ["ECU version", id.ecu_version],
-    ["BMS version", id.bms1_version],
+    ["BMS1 version", id.bms1_version],
+    ["BMS2 version", id.bms2_version],
   ];
-  const table =
-    "<table><tbody>" +
-    rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join("") +
-    "</tbody></table>";
   el.infoArea.classList.remove("muted");
-  el.infoArea.innerHTML = table;
+  el.infoArea.innerHTML = renderTable(rows);
   log("Information retrieved.", "ok");
+}
+
+function fmtNum(val, unit = "", digits = null) {
+  if (val == null || !Number.isFinite(val)) return "?";
+  const s = digits != null ? val.toFixed(digits) : String(val);
+  return `${s}${unit}`;
+}
+
+function fmtHex16(val) {
+  return val == null ? "?" : `0x${val.toString(16).padStart(4, "0").toUpperCase()}`;
+}
+
+function decodeMode(rBool2) {
+  if (rBool2 == null) return "?";
+  const modes = [[0x01, "ECO"], [0x02, "Coast"], [0x04, "Furious"], [0x08, "M1"], [0x10, "M2"]];
+  const hit = modes.find(([m]) => rBool2 & m);
+  return `${hit ? hit[1] : "none"} (${fmtHex16(rBool2)})`;
+}
+
+function renderTelemetry(t) {
+  const rows = [
+    ["Main power", t.main_power == null ? "?" : `${t.main_power} (503=off, 511=on)`],
+    ["Battery", fmtNum(t.battery, "%")],
+    ["BMS SOC", fmtNum(t.bms_soc, "%")],
+    ["BMS voltage", fmtNum(t.voltage_v, " V", 2)],
+    ["BMS cycles", fmtNum(t.bms_cycles)],
+    ["Speed", fmtNum(t.speed_kmh, " km/h", 1)],
+    ["Speed limit", fmtNum(t.speed_limit_kmh, " km/h")],
+    ["Rated max speed", fmtNum(t.rated_speed_kmh, " km/h", 1)],
+    ["Power draw", fmtNum(t.power_w, " W")],
+    ["Remaining range", fmtNum(t.range_km, " km", 1)],
+    ["Odometer", fmtNum(t.odometer_km, " km", 3)],
+    ["Trip distance", fmtNum(t.trip_km, " km", 2)],
+    ["Trip duration", fmtNum(t.trip_time_s, " s")],
+    ["Time to full", t.time_to_full == null ? "?" : (t.time_to_full === 65535 ? "N/A" : `${t.time_to_full}`)],
+    ["Riding mode", decodeMode(t.r_bool2)],
+    ["Alarm flags", fmtHex16(t.alarm)],
+    ["Status flags (rBool)", fmtHex16(t.r_bool)],
+  ];
+  el.telemetryArea.hidden = false;
+  el.telemetryArea.classList.remove("muted");
+  el.telemetryArea.innerHTML = "<h3>Live telemetry (read-only)</h3>" + renderTable(rows);
+  log("Telemetry retrieved.", "ok");
 }
 
 // ---------------------------------------------------------------------------
@@ -157,22 +360,34 @@ function clampFragment() {
   return v;
 }
 
+function getManualPasswordBytes() {
+  const raw = el.manualPassword.value.trim();
+  if (!raw) return null;
+  const bytes = hexToBytes(raw);
+  if (!bytes || bytes.length !== 16) {
+    throw new Error("Manual password must be exactly 32 hex characters (16 bytes).");
+  }
+  return bytes;
+}
+
 async function doConnect(acceptAll) {
   clearError();
   hidePrompt();
   setBusy(true);
   try {
     const gen = el.protocol.value;
-    client.fragmentSize = clampFragment();
+    const frag = clampFragment();
+    const boardRoles = selectedBoardRoles();
+    client.fragmentSize = frag;
+    savePrefs({ protocol: gen, profile: el.boardProfile.value, fragmentSize: frag });
+
     log(acceptAll ? "Requesting any device…" : "Requesting scooter…");
     await client.request({ acceptAll });
-    const dev = client.device;
-    dev.addEventListener("gattserverdisconnected", () => {
-      log("Scooter disconnected.", "warn");
-      hidePrompt();
-      updateStatus();
-    });
-    await client.connect({ gen, onEvent });
+    await client.connect({ gen, boardRoles, onEvent });
+    const saved = loadSession(client.btName);
+    if (saved && saved.passwordHex) {
+      log(`Found saved password for ${client.btName} (will use during Authenticate).`, "info");
+    }
     updateStatus();
   } catch (e) {
     handleError(e, "Connect");
@@ -186,7 +401,33 @@ async function doAuthenticate() {
   hidePrompt();
   setBusy(true);
   try {
-    await client.authenticate({ onEvent });
+    const manual = getManualPasswordBytes();
+    const saved = client.btName ? loadSession(client.btName) : null;
+    const storedPassword = manual || (saved && saved.passwordHex ? hexToBytes(saved.passwordHex) : null);
+    if (manual) {
+      log("Using manually entered 16-byte password.");
+    } else if (storedPassword) {
+      log(`Using saved password from localStorage for ${client.btName}.`);
+    }
+
+    const res = await client.authenticate({ storedPassword, onEvent });
+    if (el.rememberPassword.checked && res.password) {
+      saveSession(client.btName, {
+        passwordHex: bytesToHexLocal(res.password),
+        sn: res.serial,
+        gen: client.gen,
+        profile: el.boardProfile.value,
+      });
+      renderSavedSessions();
+      log(`Saved session & password for ${client.btName} in localStorage.`, "ok");
+    } else {
+      saveSession(client.btName, {
+        sn: res.serial,
+        gen: client.gen,
+        profile: el.boardProfile.value,
+      });
+      renderSavedSessions();
+    }
     updateStatus();
   } catch (e) {
     handleError(e, "Authenticate");
@@ -209,6 +450,19 @@ async function doInfo() {
   }
 }
 
+async function doTelemetry() {
+  clearError();
+  setBusy(true);
+  try {
+    const t = await client.readTelemetry({ onEvent });
+    renderTelemetry(t);
+  } catch (e) {
+    handleError(e, "Telemetry");
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function doDisconnect() {
   try {
     await client.disconnect();
@@ -218,16 +472,56 @@ async function doDisconnect() {
   updateStatus();
 }
 
+function doForgetPassword() {
+  if (!client.btName) return;
+  deleteSession(client.btName);
+  renderSavedSessions();
+  updateStatus();
+  log(`Forgot saved password for ${client.btName}.`, "ok");
+}
+
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
+
+const initialPrefs = loadPrefs();
+el.protocol.value = initialPrefs.protocol === "gen3" ? "gen3" : "gen2";
+el.fragmentSize.value = String(initialPrefs.fragmentSize || 20);
+el.rememberPassword.checked = Boolean(initialPrefs.rememberPassword);
+
+el.protocol.addEventListener("change", () => savePrefs({ protocol: el.protocol.value }));
+el.boardProfile.addEventListener("change", () => {
+  updateBoardRolePreview();
+  savePrefs({ profile: el.boardProfile.value });
+});
+el.fragmentSize.addEventListener("change", () => savePrefs({ fragmentSize: clampFragment() }));
+el.rememberPassword.addEventListener("change", () => savePrefs({ rememberPassword: el.rememberPassword.checked }));
 
 el.btnConnect.addEventListener("click", () => doConnect(false));
 el.btnConnectAny.addEventListener("click", () => doConnect(true));
 el.btnDisconnect.addEventListener("click", doDisconnect);
 el.btnAuth.addEventListener("click", doAuthenticate);
+el.btnForgetPwd.addEventListener("click", doForgetPassword);
 el.btnInfo.addEventListener("click", doInfo);
+el.btnTelemetry.addEventListener("click", doTelemetry);
+
+el.btnClearSessions.addEventListener("click", () => {
+  clearAllSessions();
+  renderSavedSessions();
+  updateStatus();
+  log("Cleared all saved scooters.", "ok");
+});
+el.btnCopyLog.addEventListener("click", () => copyText(el.logArea.textContent, "event log"));
+el.btnClearLog.addEventListener("click", () => { el.logArea.textContent = ""; });
+el.btnCopyFrames.addEventListener("click", () => copyText(el.frameArea.textContent, "raw frames"));
+el.btnClearFrames.addEventListener("click", () => {
+  el.frameArea.textContent = "";
+  frameCounter = 0;
+  el.frameCount.textContent = "0";
+});
 
 checkCompat();
+renderSavedSessions();
 updateStatus();
-log("Ready. Tap “Connect scooter” and pick your Ninebot/Segway scooter.");
+initBoards();
+log("Ready. Pick your scooter model if needed, then tap “Connect scooter”.");
