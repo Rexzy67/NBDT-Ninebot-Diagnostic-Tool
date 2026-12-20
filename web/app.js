@@ -8,7 +8,7 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
-const BUILD_VERSION = "2026.12.20-r11";
+const BUILD_VERSION = "2026.12.20-r12";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),

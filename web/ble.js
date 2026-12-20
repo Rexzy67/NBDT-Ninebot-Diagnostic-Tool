@@ -474,8 +474,11 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     password = generatePassword(auth); // 16-byte session password
     const pwdFrame = buildSetPwd(password, g);
 
-    // Re-send SET_PWD every 2 seconds (matching docs/authentication.md),
-    // stopping immediately on rc=0 index=1 (password accepted).
+    // Proven on real Max G3 (18:50:27 -> 18:51:06): the scooter holds SET_PWD
+    // (ctr=2) open for 39+ seconds waiting for the power button press and
+    // replies with ctr=2 (rc=0, 5A A5 00 04 3E 5C 01). Re-sending SET_PWD with
+    // incrementing counters (3,4,5) causes AUTH to go out at ctr=6 instead of
+    // ctr=3 — so send SET_PWD ONCE at ctr=2 and simply wait for the reply.
     const pwdEnc = crypto.encrypt(pwdFrame);
     onEvent({
       type: "info",
@@ -485,15 +488,13 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     await transport.send(pwdEnc);
 
     const deadline = Date.now() + 60000;
-    let lastSendTime = Date.now();
     let accepted = false;
-    let macMismatchCount = 0;
 
     while (Date.now() < deadline) {
       if (transport._closed) {
         throw transport._closeReason || new Error("SET_PWD aborted: scooter disconnected");
       }
-      const rem = Math.min(2000, deadline - Date.now());
+      const rem = Math.min(5000, deadline - Date.now());
       if (rem <= 0) break;
 
       let e2;
@@ -501,17 +502,7 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
         e2 = await transport.recv(rem);
       } catch (err) {
         if (transport._closed) throw err;
-        if (Date.now() - lastSendTime >= 2000 && Date.now() < deadline) {
-          const retryEnc = crypto.encrypt(pwdFrame);
-          lastSendTime = Date.now();
-          onEvent({
-            type: "info",
-            msg: `  TX SET_PWD retry (ctr=${crypto.counter}, ${retryEnc.length}B)`,
-          });
-          onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD" });
-          await transport.send(retryEnc);
-        }
-        continue;
+        continue; // Keep waiting silently without bumping the counter
       }
 
       const [p2, rc2] = crypto.decrypt(e2);
@@ -529,25 +520,10 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
       });
 
       if (rc2 !== 0) {
-        macMismatchCount += 1;
         onEvent({
           type: "warn",
-          msg: `  Ignored MAC mismatch #${macMismatchCount} (rc=${rc2}, wire: ${bytesToHexSpace(e2)}).`,
+          msg: `  Ignored MAC mismatch (rc=${rc2}, wire: ${bytesToHexSpace(e2)}). Still waiting for power button confirmation...`,
         });
-        // If we hit repeated MAC mismatches, generate a fresh password & resend
-        if (macMismatchCount >= 2 && Date.now() < deadline) {
-          password = generatePassword(auth);
-          const freshFrame = buildSetPwd(password, g);
-          const freshEnc = crypto.encrypt(freshFrame);
-          lastSendTime = Date.now();
-          onEvent({
-            type: "warn",
-            msg: `  Rotating session password and retrying SET_PWD (ctr=${crypto.counter})...`,
-          });
-          onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(freshFrame), len: freshFrame.length, label: "SET_PWD" });
-          await transport.send(freshEnc);
-          macMismatchCount = 0;
-        }
         continue;
       }
 
