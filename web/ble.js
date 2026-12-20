@@ -474,10 +474,8 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     password = generatePassword(auth); // 16-byte session password
     const pwdFrame = buildSetPwd(password, g);
 
-    // Send SET_PWD ONCE (counter = 2), matching NootNooot's handshake.dart and
-    // authentication.md ("In the normal flow, SET_PWD uses counter 2 and AUTH
-    // uses counter 3"). Re-sending every 1.5s increments the counter to 3,4,5
-    // and triggers a rejection / counter desync on Max G3.
+    // Re-send SET_PWD every 2 seconds (matching docs/authentication.md),
+    // stopping immediately on rc=0 index=1 (password accepted).
     const pwdEnc = crypto.encrypt(pwdFrame);
     onEvent({
       type: "info",
@@ -489,6 +487,7 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     const deadline = Date.now() + 60000;
     let lastSendTime = Date.now();
     let accepted = false;
+    let macMismatchCount = 0;
 
     while (Date.now() < deadline) {
       if (transport._closed) {
@@ -502,14 +501,12 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
         e2 = await transport.recv(rem);
       } catch (err) {
         if (transport._closed) throw err;
-        // Only re-send SET_PWD if 12s elapsed with no acceptance (in case the
-        // initial BLE write was dropped on air), avoiding rapid counter spam.
-        if (Date.now() - lastSendTime >= 12000 && Date.now() < deadline) {
+        if (Date.now() - lastSendTime >= 2000 && Date.now() < deadline) {
           const retryEnc = crypto.encrypt(pwdFrame);
           lastSendTime = Date.now();
           onEvent({
-            type: "warn",
-            msg: `  Re-sending SET_PWD (ctr=${crypto.counter}) — press the scooter's power button...`,
+            type: "info",
+            msg: `  TX SET_PWD retry (ctr=${crypto.counter}, ${retryEnc.length}B)`,
           });
           onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD" });
           await transport.send(retryEnc);
@@ -532,15 +529,25 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
       });
 
       if (rc2 !== 0) {
-        // Never parseFrame() on an unauthenticated (rc != 0) payload — random
-        // decrypted bytes can hit byte[4] == 0x3E and throw a false error.
-        // Note: if the scooter was powered off or rejected overwrite of an
-        // existing paired password, it sends a frame keyed with its old
-        // stored_password (rc=1 to us). Keep listening for a valid rc=0 reply.
+        macMismatchCount += 1;
         onEvent({
           type: "warn",
-          msg: `  Ignored frame with MAC mismatch (rc=${rc2}, wire: ${bytesToHexSpace(e2)}). Make sure the scooter display is awake/unlocked and press the power button.`,
+          msg: `  Ignored MAC mismatch #${macMismatchCount} (rc=${rc2}, wire: ${bytesToHexSpace(e2)}).`,
         });
+        // If we hit repeated MAC mismatches, generate a fresh password & resend
+        if (macMismatchCount >= 2 && Date.now() < deadline) {
+          password = generatePassword(auth);
+          const freshFrame = buildSetPwd(password, g);
+          const freshEnc = crypto.encrypt(freshFrame);
+          lastSendTime = Date.now();
+          onEvent({
+            type: "warn",
+            msg: `  Rotating session password and retrying SET_PWD (ctr=${crypto.counter})...`,
+          });
+          onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(freshFrame), len: freshFrame.length, label: "SET_PWD" });
+          await transport.send(freshEnc);
+          macMismatchCount = 0;
+        }
         continue;
       }
 

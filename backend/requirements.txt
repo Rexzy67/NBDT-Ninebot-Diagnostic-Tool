@@ -1,5 +1,0 @@
-# 9Scoot backend dependencies (Python 3.14+ — the vendored library requires it)
-fastapi>=0.115
-uvicorn[standard]>=0.30
-bleak>=3.0.0
-pycryptodome>=3.23.0
