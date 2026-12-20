@@ -21,7 +21,10 @@ import {
   REG_MCU_VERSION, REG_BMS1_VERSION, REG_BMS2_VERSION, REG_DIS_VERSION,
   REG_ECU_VERSION, REG_BLE_VERSION,
 } from "../nb-protocol.js";
-import { findDevice, resolveRoles, listProfiles, setBoardsCache } from "../boards.js";
+import {
+  SUPPORTED_HW_IDS, SN_PREFIXES, findDevice, resolveRoles,
+  listProfiles, matchModelBySn, setBoardsCache,
+} from "../boards.js";
 import { WebBleTransport, handshake, sendAndRecvFrame, asciiBytes } from "../ble.js";
 import {
   hexToBytes, bytesToHexLocal, loadPrefs, savePrefs,
@@ -115,22 +118,59 @@ await test("protocol/buildFrame length guard", () => {
 
 // --- boards.js ---
 
-await test("boards/findDevice aliases and ids", () => {
+await test("boards/X3-only profiles exclude E3 and match all 16 SN prefixes", () => {
+  assert.deepEqual(Object.keys(devices).sort(), [...SUPPORTED_HW_IDS].sort());
+  assert.equal(devices["261"], undefined, "E3 must not be included in web/boards.json");
+  assert.equal(Object.keys(SN_PREFIXES).length, 16);
+
   setBoardsCache(devices);
-  const e125s = findDevice("e125s");
-  assert.equal(e125s?.hw, "66");
-  const gt3 = findDevice("gt3");
-  assert.equal(gt3?.hw, "257");
-  assert.deepEqual(resolveRoles(gt3.entry.modules), {
-    dis: 35, ble: 4, vcu: 22, mcu: 2, bms1: 7, bms2: 6,
-  });
-  const max = findDevice("36");
-  assert.deepEqual(resolveRoles(max.entry.modules), {
-    ble: 33, vcu: 32, mcu: 32, bms1: 34,
-  });
-  assert.equal(findDevice("does-not-exist-xyz"), null);
-  const scooters = listProfiles(devices, { models: ["scooter"] });
-  assert.ok(scooters.length >= 20);
+  assert.equal(findDevice("e3"), null);
+  assert.equal(findDevice("261"), null);
+  assert.equal(findDevice("gt3"), null);
+  assert.equal(findDevice("e125s"), null);
+
+  assert.equal(findDevice("g3")?.hw, "258");
+  assert.equal(findDevice("zt3")?.hw, "256");
+  assert.equal(findDevice("f3")?.hw, "259");
+  assert.equal(listProfiles(devices).length, 3);
+
+  const expected = [
+    ["1CGA", "Max G3", "EU", "258"],
+    ["1CGB", "Max G3", "DE", "258"],
+    ["1CGC", "Max G3", "US", "258"],
+    ["1CGD", "Max G3", "AUS", "258"],
+    ["1CGE", "Max G3", "US", "258"],
+    ["1CGI", "Max G3", "EU?", "258"],
+    ["1K1D", "ZT3 Pro", "DE", "256"],
+    ["1K1E", "ZT3 Pro", "EU", "256"],
+    ["1K1I", "ZT3 Pro", "Italy", "256"],
+    ["1K1U", "ZT3 Pro", "US", "256"],
+    ["1K1Z", "ZT3 Pro", "CN", "256"],
+    ["1EFA", "F3 / F3 Pro", "CN", "259"],
+    ["1EFB", "F3 / F3 Pro", "US", "259"],
+    ["1EFC", "F3 / F3 Pro", "US", "259"],
+    ["1EFD", "F3 / F3 Pro", "DE", "259"],
+    ["1EFE", "F3 / F3 Pro", "EU", "259"],
+  ];
+
+  for (const [prefix, model, region, hw] of expected) {
+    const m = matchModelBySn(`${prefix}1234567890`, devices);
+    assert.ok(m, `Expected match for ${prefix}`);
+    assert.equal(m.prefix, prefix);
+    assert.equal(m.model, model);
+    assert.equal(m.region, region);
+    assert.equal(m.hw, hw);
+    assert.deepEqual(m.roles, {
+      dis: 35, ble: 4, vcu: 22, mcu: 2, bms1: 7, bms2: 6,
+    });
+  }
+
+  // Case-insensitive and delimiter-prefixed names
+  assert.equal(matchModelBySn("1cga9999999999")?.model, "Max G3");
+  assert.equal(matchModelBySn("NB-1K1E00001234")?.model, "ZT3 Pro");
+  // Unknown / unsupported SN
+  assert.equal(matchModelBySn("S1DE300000001"), null);
+  assert.equal(matchModelBySn("XXXX1234567890"), null);
 });
 
 // --- WebBleTransport ---
@@ -289,6 +329,7 @@ await test("ble/full simulated handshake + encrypted read round-trip", async () 
   const read = await sendAndRecvFrame(transport, clientCrypto, buildReadMcuVersion("gen2"), 1000);
   assert.equal(read.rc, 0);
   assert.equal(read.frame.cmd, CMD_READ_RESP);
+  assert.equal(read.frame.board_id, 0x01);
   assert.equal(fmtVersion(read.frame.data[0] | (read.frame.data[1] << 8)), "1.2.3");
   await transport.stop();
 });
@@ -303,11 +344,10 @@ await test("storage/prefs and sessions round-trip", () => {
     removeItem: (k) => mem.delete(k),
   };
 
-  assert.equal(loadPrefs(fakeStore).protocol, "gen2");
-  savePrefs({ protocol: "gen3", profile: "257", fragmentSize: 180, rememberPassword: true }, fakeStore);
+  assert.equal(loadPrefs(fakeStore).protocol, "gen3");
+  savePrefs({ protocol: "gen2", fragmentSize: 180, rememberPassword: true }, fakeStore);
   const p = loadPrefs(fakeStore);
-  assert.equal(p.protocol, "gen3");
-  assert.equal(p.profile, "257");
+  assert.equal(p.protocol, "gen2");
   assert.equal(p.fragmentSize, 180);
   assert.equal(p.rememberPassword, true);
 
@@ -315,11 +355,19 @@ await test("storage/prefs and sessions round-trip", () => {
   assert.equal(bytes.length, 16);
   assert.equal(bytesToHexLocal(bytes), "00112233445566778899aabbccddeeff");
 
-  saveSession("S1DABC", { passwordHex: "00112233445566778899aabbccddeeff", sn: "SN123", gen: "gen2" }, fakeStore);
+  saveSession("1CGA123456", {
+    passwordHex: "00112233445566778899aabbccddeeff",
+    sn: "1CGA123456",
+    gen: "gen3",
+    model: "Max G3",
+    region: "EU",
+    snPrefix: "1CGA",
+  }, fakeStore);
   assert.equal(listSessions(fakeStore).length, 1);
-  assert.equal(loadSession("S1DABC", fakeStore).sn, "SN123");
-  deleteSession("S1DABC", fakeStore);
-  assert.equal(loadSession("S1DABC", fakeStore), null);
+  assert.equal(loadSession("1CGA123456", fakeStore).model, "Max G3");
+  assert.equal(loadSession("1CGA123456", fakeStore).region, "EU");
+  deleteSession("1CGA123456", fakeStore);
+  assert.equal(loadSession("1CGA123456", fakeStore), null);
   saveSession("A", { sn: "1" }, fakeStore);
   saveSession("B", { sn: "2" }, fakeStore);
   clearAllSessions(fakeStore);

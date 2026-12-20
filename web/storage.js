@@ -58,8 +58,7 @@ export function bytesToHexLocal(bytes) {
 
 export function loadPrefs(storage) {
   const defaults = {
-    protocol: "gen2",
-    profile: "",
+    protocol: "gen3",
     fragmentSize: 20,
     rememberPassword: false,
   };
@@ -90,7 +89,7 @@ export function loadSession(btName, storage) {
   return { key: btName, ...entry };
 }
 
-export function saveSession(btName, { passwordHex = null, sn = null, gen = "gen2", profile = "" } = {}, storage) {
+export function saveSession(btName, { passwordHex = null, sn = null, gen = "gen3", model = null, region = null, snPrefix = null } = {}, storage) {
   if (!btName) return false;
   const map = readJson(SESSIONS_KEY, {}, storage);
   const existing = map[btName] || {};
@@ -99,8 +98,10 @@ export function saveSession(btName, { passwordHex = null, sn = null, gen = "gen2
     btName,
     passwordHex: passwordHex !== null ? normalizeHex(passwordHex) : (existing.passwordHex || null),
     sn: sn ?? existing.sn ?? null,
-    gen: gen || existing.gen || "gen2",
-    profile: profile ?? existing.profile ?? "",
+    gen: gen || existing.gen || "gen3",
+    model: model ?? existing.model ?? null,
+    region: region ?? existing.region ?? null,
+    snPrefix: snPrefix ?? existing.snPrefix ?? null,
     updatedAt: Date.now(),
   };
   return writeJson(SESSIONS_KEY, map, storage);

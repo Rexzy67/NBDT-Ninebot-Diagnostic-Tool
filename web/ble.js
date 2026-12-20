@@ -14,8 +14,9 @@ import {
   buildReadSpeedLimit, buildReadRatedSpeed, buildReadMileage, buildReadSingleMileage,
   buildReadRunningTime, buildReadPower, buildReadAlarm, buildReadTimeFull,
   buildReadBool, buildReadBool2, buildReadVoltage, buildReadCycleCount, buildReadBmsSoc,
-  bytesToHexSpace, fmtVersion, setBoards, resetBoards,
+  bytesToHexSpace, fmtVersion, setBoards, resetBoards, getBoards,
 } from "./nb-protocol.js";
+import { matchModelBySn, describeRoles, formatDetectedModel } from "./boards.js";
 
 // ---------------------------------------------------------------------------
 // GATT UUIDs
@@ -345,10 +346,14 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
 
   const auth = resp.data.slice(0, 16);
   const sn = resp.data.slice(16, 30);
+  const snStr = decodeAscii(sn);
   const hasStoredPwd = resp.index !== 0;
   onEvent({ type: "info", msg: `  auth: ${bytesToHex(auth)}` });
-  onEvent({ type: "info", msg: `  sn:   ${decodeAscii(sn) || bytesToHex(sn)}` });
+  onEvent({ type: "info", msg: `  sn:   ${snStr || bytesToHex(sn)}` });
   onEvent({ type: "info", msg: `  has_stored_pwd: ${hasStoredPwd}` });
+  if (snStr) {
+    onEvent({ type: "sn", sn: snStr });
+  }
 
   crypto.setAuthParam(auth);
   crypto.startSn();
@@ -483,7 +488,7 @@ export class ScooterClient {
     this.server = null;
     this.transport = null;
     this.crypto = null;
-    this.gen = "gen2";
+    this.gen = "gen3";
     this.btName = null;
     this.connected = false;
     this.authenticated = false;
@@ -492,6 +497,8 @@ export class ScooterClient {
     this.lastPassword = null;
     this.lastSn = null;
     this.boardRoles = null;
+    this.detectedModel = null;
+    this.boardsMap = null;
     this.onDisconnected = onDisconnected;
     this._boundDisconnect = () => this._handleDisconnect();
   }
@@ -505,25 +512,45 @@ export class ScooterClient {
     return this.device;
   }
 
-  async connect({ gen = "gen2", boardRoles = null, onEvent = () => {} } = {}) {
+  _applyAutoBoard(snOrName, source, onEvent) {
+    const match = matchModelBySn(snOrName, this.boardsMap || undefined);
+    if (match) {
+      resetBoards();
+      setBoards(match.roles);
+      this.boardRoles = { ...match.roles };
+      this.detectedModel = match;
+      onEvent({
+        type: "info",
+        msg: `Auto-detected ${formatDetectedModel(match)} from ${source}.`,
+      });
+      onEvent({
+        type: "info",
+        msg: `Board roles: ${describeRoles(getBoards())}`,
+      });
+      onEvent({ type: "model", match, source });
+    } else if (source === "handshake SN") {
+      this.detectedModel = null;
+      this.boardRoles = null;
+      const prefix = String(snOrName || "").replace(/\0/g, "").trim().toUpperCase().slice(0, 4) || "?";
+      onEvent({
+        type: "warn",
+        msg: `Unrecognized SN prefix '${prefix}'. This app only supports Ninebot X3 models (Max G3, ZT3 Pro, F3 / F3 Pro) — E3 is not supported. Keeping default X3 board layout.`,
+      });
+      onEvent({ type: "model", match: null, source, prefix });
+    }
+    return match;
+  }
+
+  async connect({ gen = "gen3", boardsMap = null, onEvent = () => {} } = {}) {
     this._guardBusy();
     this.busy = true;
     try {
       if (!this.device) throw new Error("Select a scooter first");
       this.gen = normGen(gen);
-
+      if (boardsMap) this.boardsMap = boardsMap;
+      this.detectedModel = null;
+      this.boardRoles = null;
       resetBoards();
-      if (boardRoles && Object.keys(boardRoles).length) {
-        setBoards(boardRoles);
-        this.boardRoles = { ...boardRoles };
-        const roleStr = Object.entries(boardRoles)
-          .map(([k, v]) => `${k}=0x${v.toString(16).padStart(2, "0").toUpperCase()}`)
-          .join(", ");
-        onEvent({ type: "info", msg: `Board retargeting active: ${roleStr}` });
-      } else {
-        this.boardRoles = null;
-        onEvent({ type: "info", msg: "Using default E125S board layout." });
-      }
 
       const label = this.device.name || this.device.id || "device";
       onEvent({ type: "info", msg: `Connecting to ${label} (${this.gen})...` });
@@ -554,6 +581,14 @@ export class ScooterClient {
       this.btName = name;
       onEvent({ type: "info", msg: `Device name (encryption key): ${name}` });
 
+      const initialMatch = this._applyAutoBoard(name, "device name", onEvent);
+      if (!initialMatch) {
+        onEvent({
+          type: "info",
+          msg: `Using default X3 board layout (${describeRoles(getBoards())}). Exact model will be auto-detected from the SN after PRE_COMM.`,
+        });
+      }
+
       const ecbInput = this.gen === "gen2" ? FW_DATA.subarray(0, 16) : new Uint8Array(16);
       this.crypto = new NbCrypto(ecbInput);
 
@@ -562,7 +597,7 @@ export class ScooterClient {
       this.lastPassword = null;
       this.lastSn = null;
       onEvent({ type: "connected", btName: this.btName, gen: this.gen });
-      return { btName: this.btName, gen: this.gen };
+      return { btName: this.btName, gen: this.gen, detectedModel: this.detectedModel };
     } catch (e) {
       await this.disconnect();
       throw e;
@@ -577,19 +612,25 @@ export class ScooterClient {
     this.busy = true;
     try {
       onEvent({ type: "info", msg: "Starting Encryption2 handshake..." });
+      const wrappedEvent = (ev) => {
+        if (ev.type === "sn" && ev.sn) {
+          this._applyAutoBoard(ev.sn, "handshake SN", onEvent);
+        }
+        onEvent(ev);
+      };
       const { password, sn, hasStoredPwd } = await handshake(
         this.transport,
         this.crypto,
         this.btName,
         this.gen,
-        { storedPassword, onEvent }
+        { storedPassword, onEvent: wrappedEvent }
       );
       this.authenticated = true;
       this.lastPassword = password;
       this.lastSn = sn;
       const serial = decodeAscii(sn);
-      onEvent({ type: "authenticated", serial, password, hasStoredPwd });
-      return { serial, password, hasStoredPwd };
+      onEvent({ type: "authenticated", serial, password, hasStoredPwd, detectedModel: this.detectedModel });
+      return { serial, password, hasStoredPwd, detectedModel: this.detectedModel };
     } catch (e) {
       this.authenticated = false;
       throw e;
@@ -671,10 +712,19 @@ export class ScooterClient {
       const bms1Ver = await readU16(buildReadBms1Version(this.gen), "BMS1 version");
       const bms2Ver = await readU16(buildReadBms2Version(this.gen), "BMS2 version");
 
+      const serialNumber = snData ? decodeAscii(snData) : null;
+      if (serialNumber) {
+        this._applyAutoBoard(serialNumber, "DIS SN", onEvent);
+      }
+      const m = this.detectedModel;
       return {
         connection: { btName: this.btName, gen: this.gen },
         identification: {
-          serial_number: snData ? decodeAscii(snData) : null,
+          model: m ? m.model : null,
+          region: m ? m.region : null,
+          sn_prefix: m ? m.prefix : null,
+          stock_speed: m ? m.speed : null,
+          serial_number: serialNumber,
           ecu_part_number: ecuPn ? decodeAscii(ecuPn) : null,
           display_version: fmtVersion(disVer),
           mcu_version: fmtVersion(mcuVer),
@@ -763,6 +813,8 @@ export class ScooterClient {
     this.transport = null;
     this.server = null;
     this.crypto = null;
+    this.detectedModel = null;
+    this.boardRoles = null;
   }
 
   _guardBusy() {

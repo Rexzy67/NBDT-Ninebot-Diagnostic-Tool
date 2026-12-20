@@ -1,29 +1,70 @@
-// boards.js — Per-device BLE board (module) address resolution.
+// boards.js — X3 KickScooter board definitions and SN-prefix auto-detection.
 //
-// Direct JS port of backend/vendor/boards.py. Different Segway/Ninebot models
-// place the same logical role on different BLE board IDs (e.g. vehicle control
-// is `ecu` 0x09 on the E125S, `vcu` 0x16 on GT3/ZT3/G3, and `ctrl` 0x20 on
-// classic KickScooters). boards.json contains the module-name -> board-ID maps.
+// Supported models ONLY: Ninebot X3 generation (Max G3, ZT3 Pro, F3 / F3 Pro).
+// E3 and other generations are intentionally not supported.
+
+export const SUPPORTED_HW_IDS = Object.freeze(["256", "258", "259"]);
 
 export const ALIASES = Object.freeze({
-  e125s: "66",
-  e150s: "4102",
-  e250s: "4102",
-  gt3: "257",
-  supergt3: "257",
-  "superscooter-gt3": "257",
   zt3: "256",
   zt3pro: "256",
   g3: "258",
   maxg3: "258",
   g3plus: "258",
+  f3: "259",
+  f3pro: "259",
 });
 
+// Exact serial-number prefix map (first 4 characters) for supported X3 models.
+export const SN_PREFIXES = Object.freeze({
+  // Max G3 (HW 258)
+  "1CGA": { hw: "258", model: "Max G3", region: "EU", speed: "25 km/h" },
+  "1CGB": { hw: "258", model: "Max G3", region: "DE", speed: "20 km/h" },
+  "1CGC": { hw: "258", model: "Max G3", region: "US", speed: "Standard (45 km/h)" },
+  "1CGD": { hw: "258", model: "Max G3", region: "AUS", speed: "25 km/h (45 km/h)" },
+  "1CGE": { hw: "258", model: "Max G3", region: "US", speed: "45 km/h" },
+  "1CGI": { hw: "258", model: "Max G3", region: "EU?", speed: "25 km/h" },
+
+  // ZT3 Pro (HW 256)
+  "1K1D": { hw: "256", model: "ZT3 Pro", region: "DE", speed: "20 km/h" },
+  "1K1E": { hw: "256", model: "ZT3 Pro", region: "EU", speed: "25 km/h" },
+  "1K1I": { hw: "256", model: "ZT3 Pro", region: "Italy", speed: "25 km/h" },
+  "1K1U": { hw: "256", model: "ZT3 Pro", region: "US", speed: "40 km/h" },
+  "1K1Z": { hw: "256", model: "ZT3 Pro", region: "CN", speed: "32 km/h" },
+
+  // F3 / F3 Pro (HW 259)
+  "1EFA": { hw: "259", model: "F3 / F3 Pro", region: "CN", speed: "32 km/h" },
+  "1EFB": { hw: "259", model: "F3 / F3 Pro", region: "US", speed: "32 km/h" },
+  "1EFC": { hw: "259", model: "F3 / F3 Pro", region: "US", speed: "Standard (35 km/h)" },
+  "1EFD": { hw: "259", model: "F3 / F3 Pro", region: "DE", speed: "20 km/h" },
+  "1EFE": { hw: "259", model: "F3 / F3 Pro", region: "EU", speed: "25 km/h" },
+});
+
+// Built-in fallback board map (identical for Max G3, ZT3 Pro, F3 / F3 Pro) so
+// auto-detection still resolves roles cleanly even if boards.json fails to load.
+const FALLBACK_MODULES = Object.freeze({
+  mcu: 2,
+  ble: 4,
+  bms2: 6,
+  bms1: 7,
+  vcu: 22,
+  tft: 35,
+});
+
+const SUPPORTED_SET = new Set(SUPPORTED_HW_IDS);
 let _cachedBoards = null;
 
+function filterSupported(devices = {}) {
+  const out = {};
+  for (const [hw, entry] of Object.entries(devices)) {
+    if (SUPPORTED_SET.has(String(hw))) out[String(hw)] = entry;
+  }
+  return out;
+}
+
 /**
- * Load board definitions from ./boards.json (browser fetch).
- * Returns the `devices` map keyed by hardware id string.
+ * Load supported X3 board definitions from ./boards.json (browser fetch).
+ * Any non-X3 entries (e.g. E3) are filtered out.
  */
 export async function loadBoards(url = "./boards.json") {
   if (_cachedBoards) return _cachedBoards;
@@ -32,39 +73,40 @@ export async function loadBoards(url = "./boards.json") {
     throw new Error(`Failed to load boards.json (HTTP ${resp.status})`);
   }
   const data = await resp.json();
-  _cachedBoards = data.devices || {};
+  _cachedBoards = filterSupported(data.devices || {});
   return _cachedBoards;
 }
 
 /**
- * Inject preloaded devices map (handy for tests / Node without fetch).
+ * Inject preloaded devices map (used by tests / Node without fetch).
  */
 export function setBoardsCache(devices) {
-  _cachedBoards = devices || null;
+  _cachedBoards = devices ? filterSupported(devices) : null;
 }
 
 /**
- * Match a device by hardware id, alias, exact slug/name, or substring.
+ * Match a supported X3 scooter by hardware id, alias, exact slug/name, or substring.
  * Returns { hw, entry } or null.
  */
 export function findDevice(query, devices = _cachedBoards || {}) {
+  const devs = filterSupported(devices);
   const q = String(query ?? "").trim().toLowerCase();
   if (!q) return null;
 
-  if (Object.prototype.hasOwnProperty.call(devices, q)) {
-    return { hw: q, entry: devices[q] };
+  if (Object.prototype.hasOwnProperty.call(devs, q)) {
+    return { hw: q, entry: devs[q] };
   }
   const aliased = ALIASES[q];
-  if (aliased && Object.prototype.hasOwnProperty.call(devices, aliased)) {
-    return { hw: aliased, entry: devices[aliased] };
+  if (aliased && Object.prototype.hasOwnProperty.call(devs, aliased)) {
+    return { hw: aliased, entry: devs[aliased] };
   }
 
-  for (const [hw, d] of Object.entries(devices)) {
+  for (const [hw, d] of Object.entries(devs)) {
     const slug = (d.slug || "").toLowerCase();
     const name = (d.name || "").toLowerCase();
     if (q === slug || q === name) return { hw, entry: d };
   }
-  for (const [hw, d] of Object.entries(devices)) {
+  for (const [hw, d] of Object.entries(devs)) {
     const slug = (d.slug || "").toLowerCase();
     const name = (d.name || "").toLowerCase();
     if (slug.includes(q) || name.includes(q)) return { hw, entry: d };
@@ -73,8 +115,50 @@ export function findDevice(query, devices = _cachedBoards || {}) {
 }
 
 /**
+ * Auto-detect a supported X3 scooter model, region, stock speed spec, and
+ * resolved BLE board roles from a serial number (or BLE name containing the SN).
+ * Returns null if the SN does not match any supported X3 prefix.
+ */
+export function matchModelBySn(snOrName, devices = _cachedBoards || {}) {
+  const raw = String(snOrName ?? "").replace(/\0/g, "").trim().toUpperCase();
+  if (raw.length < 4) return null;
+
+  let matchedPrefix = null;
+  const start4 = raw.slice(0, 4);
+  if (Object.prototype.hasOwnProperty.call(SN_PREFIXES, start4)) {
+    matchedPrefix = start4;
+  } else {
+    // Handle advertised names that wrap the SN with a separator (e.g. NB-1CGA...)
+    for (const prefix of Object.keys(SN_PREFIXES)) {
+      const idx = raw.indexOf(prefix);
+      if (idx > 0 && /[^A-Z0-9]/.test(raw[idx - 1])) {
+        matchedPrefix = prefix;
+        break;
+      }
+    }
+  }
+  if (!matchedPrefix) return null;
+
+  const meta = SN_PREFIXES[matchedPrefix];
+  const entry = devices[meta.hw] || {
+    name: `Segway ${meta.model}`,
+    model: "scooter",
+    modules: { ...FALLBACK_MODULES },
+  };
+  const roles = resolveRoles(entry.modules || FALLBACK_MODULES);
+  return {
+    prefix: matchedPrefix,
+    hw: meta.hw,
+    model: meta.model,
+    region: meta.region,
+    speed: meta.speed,
+    entry,
+    roles,
+  };
+}
+
+/**
  * Map a device's raw module map to the logical roles nb-protocol.js uses.
- * Only present roles are returned (missing ones keep the builder defaults).
  */
 export function resolveRoles(modules = {}) {
   const g = (k) => (modules[k] != null ? modules[k] : undefined);
@@ -94,17 +178,13 @@ export function resolveRoles(modules = {}) {
   return out;
 }
 
-/**
- * Return scooter/motor/ebike profiles sorted by display name for dropdowns.
- */
-export function listProfiles(devices = _cachedBoards || {}, { models = null } = {}) {
-  const allowed = models ? new Set(models) : null;
-  return Object.entries(devices)
-    .filter(([, d]) => !allowed || allowed.has(d.model))
+export function listProfiles(devices = _cachedBoards || {}) {
+  const devs = filterSupported(devices);
+  return Object.entries(devs)
     .map(([hw, entry]) => ({
       hw,
       name: entry.name || `Device ${hw}`,
-      model: entry.model || "other",
+      model: entry.model || "scooter",
       slug: entry.slug || "",
       roles: resolveRoles(entry.modules || {}),
     }))
@@ -121,13 +201,7 @@ export function describeRoles(roles = {}) {
     .join(", ");
 }
 
-export function describe(entry, roles) {
-  const mods = Object.entries(entry.modules || {})
-    .sort((a, b) => a[1] - b[1])
-    .map(([k, v]) => `${k}=${fmtHex(v)}`)
-    .join(", ");
-  const roleStr = Object.entries(roles)
-    .map(([k, v]) => `${k}->${fmtHex(v)}`)
-    .join(", ");
-  return `${entry.name} (modules: ${mods})\n  roles: ${roleStr}`;
+export function formatDetectedModel(match) {
+  if (!match) return "Unknown / unsupported model";
+  return `${match.model} — ${match.region} (${match.speed}) [SN ${match.prefix}, ID ${match.hw}]`;
 }

@@ -1,8 +1,8 @@
 // app.js — UI wiring for the NBDT Web Bluetooth build. No build step.
 
 import { ScooterClient, webBluetoothSupported } from "./ble.js";
-import { loadBoards, findDevice, listProfiles, resolveRoles, describeRoles } from "./boards.js";
-import { DEFAULT_BOARDS } from "./nb-protocol.js";
+import { loadBoards, describeRoles, formatDetectedModel } from "./boards.js";
+import { DEFAULT_BOARDS, getBoards } from "./nb-protocol.js";
 import {
   loadPrefs, savePrefs, listSessions, loadSession, saveSession,
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
@@ -11,7 +11,7 @@ import {
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
-  boardProfile: $("board-profile"),
+  detectedModel: $("detected-model"),
   boardRoles: $("board-roles"),
   fragmentSize: $("fragment-size"),
   rememberPassword: $("remember-password"),
@@ -48,6 +48,7 @@ const client = new ScooterClient({
   onDisconnected: () => {
     log("Scooter disconnected.", "warn");
     hidePrompt();
+    updateDetectedModel(null, null);
     updateStatus();
   },
 });
@@ -172,44 +173,33 @@ function checkCompat() {
 }
 
 // ---------------------------------------------------------------------------
-// Board profiles + saved sessions UI
+// Auto-detected model + board roles + saved sessions UI
 // ---------------------------------------------------------------------------
 
-function selectedBoardRoles() {
-  const hw = el.boardProfile.value;
-  if (!hw) return null;
-  const match = findDevice(hw, boardsMap);
-  return match ? resolveRoles(match.entry.modules || {}) : null;
-}
-
-function updateBoardRolePreview() {
-  const roles = selectedBoardRoles();
-  const effective = { ...DEFAULT_BOARDS, ...(roles || {}) };
-  el.boardRoles.textContent = roles
-    ? `Roles: ${describeRoles(effective)}`
-    : `Roles (E125S default): ${describeRoles(DEFAULT_BOARDS)}`;
+function updateDetectedModel(match, source, prefix = null) {
+  if (match) {
+    el.detectedModel.textContent = `Detected model: ${formatDetectedModel(match)}`;
+    el.detectedModel.style.color = "var(--ok)";
+    el.boardRoles.textContent = `Roles (${match.model}): ${describeRoles(getBoards())}`;
+  } else if (source === "handshake SN") {
+    el.detectedModel.textContent = `Detected model: unsupported SN prefix '${prefix || "?"}' (X3 only: Max G3, ZT3 Pro, F3 / F3 Pro — E3 not supported)`;
+    el.detectedModel.style.color = "var(--warn)";
+    el.boardRoles.textContent = `Roles (X3 default): ${describeRoles(DEFAULT_BOARDS)}`;
+  } else {
+    el.detectedModel.textContent = "Detected model: waiting for connection (auto-detected from SN prefix)";
+    el.detectedModel.style.color = "";
+    el.boardRoles.textContent = `Roles (X3 default): ${describeRoles(DEFAULT_BOARDS)}`;
+  }
 }
 
 async function initBoards() {
   try {
     boardsMap = await loadBoards("./boards.json");
-    const profiles = listProfiles(boardsMap, { models: ["scooter", "motor", "assisted_ebike"] });
-    const frag = document.createDocumentFragment();
-    for (const p of profiles) {
-      const opt = document.createElement("option");
-      opt.value = p.hw;
-      opt.textContent = `${p.name} (ID ${p.hw})`;
-      frag.appendChild(opt);
-    }
-    el.boardProfile.appendChild(frag);
-    const prefs = loadPrefs();
-    if (prefs.profile && el.boardProfile.querySelector(`option[value="${CSS.escape(prefs.profile)}"]`)) {
-      el.boardProfile.value = prefs.profile;
-    }
-    updateBoardRolePreview();
-    log(`Loaded ${profiles.length} scooter/motor board profiles from boards.json.`);
+    client.boardsMap = boardsMap;
+    updateDetectedModel(null, null);
+    log(`Loaded ${Object.keys(boardsMap).length} supported X3 board profiles (Max G3, ZT3 Pro, F3 / F3 Pro).`);
   } catch (e) {
-    log(`Could not load boards.json (${e.message}) — using default E125S layout.`, "warn");
+    log(`Could not load boards.json (${e.message}) — using built-in X3 board layout.`, "warn");
   }
 }
 
@@ -227,7 +217,8 @@ function renderSavedSessions() {
     row.className = "session-item";
     const info = document.createElement("div");
     const title = document.createElement("div");
-    title.textContent = `${s.btName} (${s.gen || "gen2"})`;
+    const modelLabel = s.model ? ` — ${s.model}${s.region ? ` (${s.region})` : ""}` : "";
+    title.textContent = `${s.btName}${modelLabel} (${s.gen || "gen3"})`;
     const meta = document.createElement("div");
     meta.className = "session-meta";
     const parts = [];
@@ -266,6 +257,7 @@ function onEvent(ev) {
     case "prompt": showPrompt(ev.msg); log(ev.msg, "prompt"); break;
     case "progress": log(`Reading ${ev.field}…`); break;
     case "frame": logFrame(ev); break;
+    case "model": updateDetectedModel(ev.match, ev.source, ev.prefix); break;
     case "connected": log(`Connected to ${ev.btName} (${ev.gen}).`, "ok"); break;
     case "authenticated": log(`Authenticated. Serial: ${ev.serial}`, "ok"); break;
     default: break;
@@ -291,6 +283,9 @@ function renderTable(rows) {
 function renderInfo(info) {
   const id = info.identification || {};
   const rows = [
+    ["Detected model", id.model],
+    ["Region / SN prefix", id.region ? `${id.region} (${id.sn_prefix})` : null],
+    ["Stock speed spec", id.stock_speed],
     ["Serial number", id.serial_number],
     ["ECU part number", id.ecu_part_number],
     ["Display version", id.display_version],
@@ -377,13 +372,12 @@ async function doConnect(acceptAll) {
   try {
     const gen = el.protocol.value;
     const frag = clampFragment();
-    const boardRoles = selectedBoardRoles();
     client.fragmentSize = frag;
-    savePrefs({ protocol: gen, profile: el.boardProfile.value, fragmentSize: frag });
+    savePrefs({ protocol: gen, fragmentSize: frag });
 
     log(acceptAll ? "Requesting any device…" : "Requesting scooter…");
     await client.request({ acceptAll });
-    await client.connect({ gen, boardRoles, onEvent });
+    await client.connect({ gen, boardsMap, onEvent });
     const saved = loadSession(client.btName);
     if (saved && saved.passwordHex) {
       log(`Found saved password for ${client.btName} (will use during Authenticate).`, "info");
@@ -411,21 +405,23 @@ async function doAuthenticate() {
     }
 
     const res = await client.authenticate({ storedPassword, onEvent });
+    const m = res.detectedModel;
+    const sessionMeta = {
+      sn: res.serial,
+      gen: client.gen,
+      model: m ? m.model : null,
+      region: m ? m.region : null,
+      snPrefix: m ? m.prefix : null,
+    };
     if (el.rememberPassword.checked && res.password) {
       saveSession(client.btName, {
+        ...sessionMeta,
         passwordHex: bytesToHexLocal(res.password),
-        sn: res.serial,
-        gen: client.gen,
-        profile: el.boardProfile.value,
       });
       renderSavedSessions();
       log(`Saved session & password for ${client.btName} in localStorage.`, "ok");
     } else {
-      saveSession(client.btName, {
-        sn: res.serial,
-        gen: client.gen,
-        profile: el.boardProfile.value,
-      });
+      saveSession(client.btName, sessionMeta);
       renderSavedSessions();
     }
     updateStatus();
@@ -469,6 +465,7 @@ async function doDisconnect() {
   } catch (_) {}
   log("Disconnected.", "ok");
   hidePrompt();
+  updateDetectedModel(null, null);
   updateStatus();
 }
 
@@ -485,15 +482,11 @@ function doForgetPassword() {
 // ---------------------------------------------------------------------------
 
 const initialPrefs = loadPrefs();
-el.protocol.value = initialPrefs.protocol === "gen3" ? "gen3" : "gen2";
+el.protocol.value = initialPrefs.protocol === "gen2" ? "gen2" : "gen3";
 el.fragmentSize.value = String(initialPrefs.fragmentSize || 20);
 el.rememberPassword.checked = Boolean(initialPrefs.rememberPassword);
 
 el.protocol.addEventListener("change", () => savePrefs({ protocol: el.protocol.value }));
-el.boardProfile.addEventListener("change", () => {
-  updateBoardRolePreview();
-  savePrefs({ profile: el.boardProfile.value });
-});
 el.fragmentSize.addEventListener("change", () => savePrefs({ fragmentSize: clampFragment() }));
 el.rememberPassword.addEventListener("change", () => savePrefs({ rememberPassword: el.rememberPassword.checked }));
 
@@ -524,4 +517,4 @@ checkCompat();
 renderSavedSessions();
 updateStatus();
 initBoards();
-log("Ready. Pick your scooter model if needed, then tap “Connect scooter”.");
+log("Ready. Tap “Connect scooter” — your X3 model will be auto-detected from its serial number.");

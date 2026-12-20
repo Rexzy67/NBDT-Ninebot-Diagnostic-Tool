@@ -35,14 +35,15 @@ export const CMD_PRE_COMM = 0x5b;
 export const CMD_SET_PWD = 0x5c;
 export const CMD_AUTH = 0x5d;
 
-// Board IDs (mutable so setBoards can retarget per model; default = E125S)
+// Board IDs (mutable so setBoards can retarget per model; default = X3 layout:
+// Max G3, ZT3 Pro, F3 / F3 Pro). E3 is not supported.
 export const DEFAULT_BOARDS = Object.freeze({
-  dis: 0x01,
-  ble: 0x04,
-  vcu: 0x09,
-  mcu: 0x20,
-  bms1: 0x22,
-  bms2: 0x23,
+  dis: 0x23,  // tft (35)
+  ble: 0x04,  // ble (4)
+  vcu: 0x16,  // vcu (22)
+  mcu: 0x02,  // mcu (2)
+  bms1: 0x07, // bms1 (7)
+  bms2: 0x06, // bms2 (6)
   hep: 0x28,
 });
 
@@ -54,7 +55,7 @@ export let BOARD_BMS1 = DEFAULT_BOARDS.bms1;
 export let BOARD_BMS2 = DEFAULT_BOARDS.bms2;
 export let BOARD_HEP = DEFAULT_BOARDS.hep;
 
-// DIS dashboard registers (target 0x01)
+// DIS dashboard registers (target BOARD_DIS)
 export const REG_SN = 0x10;
 export const REG_ALARM = 0x1c;
 export const REG_LEFT_MILEAGE = 0x25;
@@ -78,14 +79,14 @@ export const REG_BMS1_VERSION = 0x30;
 export const REG_BMS2_VERSION = 0x31;
 export const REG_ECU_VERSION = 0x4c;
 
-// VCU registers (target 0x09)
+// VCU registers (target BOARD_VCU)
 export const REG_MAIN_POWER = 0x03;
 export const REG_ECU_PN = 0x28;
 
-// BLE registers (target 0x04)
+// BLE registers (target BOARD_BLE)
 export const REG_BLE_VERSION = 0x68;
 
-// BMS registers (target 0x22 / 0x23)
+// BMS registers (target BOARD_BMS1 / BOARD_BMS2)
 export const REG_VOLTAGE = 0x1a;
 export const REG_BMS_CYCLE_COUNT = 0x1b;
 export const REG_BMS_SOC = 0x32;

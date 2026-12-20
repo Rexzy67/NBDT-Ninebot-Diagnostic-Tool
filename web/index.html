@@ -11,9 +11,10 @@
   <header>
     <h1>NBDT <span class="sub">Ninebot Diagnostic Tool</span></h1>
     <p class="hint">
-      Runs entirely in your browser via Web Bluetooth. No server required.
-      Discovery → Connect → Authenticate → Diagnostics. Make sure the scooter is
-      powered on; you may be asked to press its power button during authentication.
+      For Ninebot <strong>X3 Generation</strong> KickScooters only
+      (<strong>Max G3, ZT3 Pro, F3 / F3 Pro</strong> — E3 is not supported).
+      Runs entirely in your browser via Web Bluetooth with automatic model &amp;
+      board detection from the scooter's serial number.
     </p>
   </header>
 
@@ -24,22 +25,17 @@
     <section>
       <h2>1. Connect</h2>
       <p class="hint">Web Bluetooth can't passively list nearby devices — tap Connect and pick your scooter from the browser's picker.</p>
-      <div class="row grid-2">
+      <div class="row">
         <label>
           Protocol
           <select id="protocol">
-            <option value="gen2" selected>gen2 (E125S and older)</option>
-            <option value="gen3">gen3 (newer)</option>
-          </select>
-        </label>
-        <label>
-          Scooter model (board map)
-          <select id="board-profile">
-            <option value="">Default (E125S layout)</option>
+            <option value="gen3" selected>gen3 (X3 default — 0x5AB5)</option>
+            <option value="gen2">gen2 (legacy fallback — 0x5AA5)</option>
           </select>
         </label>
       </div>
-      <div id="board-roles" class="hint mono-small">Roles: dis=0x01, ble=0x04, vcu=0x09, mcu=0x20, bms1=0x22, bms2=0x23, hep=0x28</div>
+      <div id="detected-model" class="hint">Detected model: waiting for connection (auto-detected from SN prefix)</div>
+      <div id="board-roles" class="hint mono-small">Roles (X3 default): dis=0x23, ble=0x04, vcu=0x16, mcu=0x02, bms1=0x07, bms2=0x06, hep=0x28</div>
       <div class="row buttons">
         <button id="btn-connect" class="primary">Connect scooter</button>
         <button id="btn-connect-any" class="ghost" title="Show all Bluetooth devices (troubleshooting)">Any device…</button>
