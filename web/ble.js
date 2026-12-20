@@ -129,17 +129,14 @@ export async function requestScooter({ acceptAll = false } = {}) {
 // Characteristic discovery (port of find_characteristics)
 // ---------------------------------------------------------------------------
 
-export async function findCharacteristics(server, gen, onEvent = () => {}) {
-  const gen2 = normGen(gen) === "gen2";
-  const order = gen2
-    ? [
-        { svc: NORDIC_SERVICE, write: NORDIC_WRITE, notify: NORDIC_NOTIFY, label: "Nordic UART" },
-        { svc: NB_SERVICE, write: NB_WRITE, notify: NB_NOTIFY, label: "Ninebot Custom" },
-      ]
-    : [
-        { svc: NB_SERVICE, write: NB_WRITE, notify: NB_NOTIFY, label: "Ninebot Custom" },
-        { svc: NORDIC_SERVICE, write: NORDIC_WRITE, notify: NORDIC_NOTIFY, label: "Nordic UART" },
-      ];
+export async function findCharacteristics(server, _gen, onEvent = () => {}) {
+  // Always prefer Nordic UART first — real X3 hardware (Max G3 1CGBF2620C0838)
+  // explicitly advertises 6e400001-b5a3-f393-e0a9-e50e24dcca9e while also
+  // exposing the Ninebot Custom service (which ignores PRE_COMM).
+  const order = [
+    { svc: NORDIC_SERVICE, write: NORDIC_WRITE, notify: NORDIC_NOTIFY, label: "Nordic UART" },
+    { svc: NB_SERVICE, write: NB_WRITE, notify: NB_NOTIFY, label: "Ninebot Custom" },
+  ];
 
   for (const cand of order) {
     try {
