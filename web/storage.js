@@ -58,8 +58,8 @@ export function bytesToHexLocal(bytes) {
 
 export function loadPrefs(storage) {
   const defaults = {
-    protocol: "gen3",
-    fragmentSize: 20,
+    protocol: "gen2",
+    fragmentSize: 64,
     rememberPassword: false,
   };
   const saved = readJson(PREFS_KEY, {}, storage);

@@ -455,7 +455,28 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
           rc: rc2,
           label: "SET_PWD",
         });
+        onEvent({
+          type: rc2 === 0 ? "info" : "warn",
+          msg: `  RX SET_PWD (${e2.length}B, rc=${rc2}): ${bytesToHexSpace(p2)}`,
+        });
         if (rc2 !== 0) {
+          onEvent({ type: "warn", msg: `  RX SET_PWD raw wire: ${bytesToHexSpace(e2)}` });
+          // Diagnostic: check whether the scooter replied using an alternate key
+          const alts = [
+            ["name+FW_DATA", btName, FW_DATA],
+            ["password+auth", password, auth],
+            ["name+null", btName, null],
+          ];
+          for (const [altLabel, ak1, ak2] of alts) {
+            const probe = new NbCrypto(crypto.ecbInput);
+            probe.setAuthParam(auth);
+            probe.setKey(ak1, ak2);
+            const [ap, arc] = probe.decrypt(e2);
+            if (arc === 0) {
+              onEvent({ type: "ok", msg: `  (decoded with ${altLabel}, rc=0): ${bytesToHexSpace(ap)}` });
+              break;
+            }
+          }
           onEvent({ type: "warn", msg: `SET_PWD decrypt tag mismatch (rc=${rc2})` });
         }
         resp2 = parseFrame(p2);
@@ -550,12 +571,12 @@ export class ScooterClient {
     this.server = null;
     this.transport = null;
     this.crypto = null;
-    this.gen = "gen3";
+    this.gen = "gen2";
     this.btName = null;
     this.connected = false;
     this.authenticated = false;
     this.busy = false;
-    this.fragmentSize = 20;
+    this.fragmentSize = 64;
     this.writeMode = "auto";
     this.lastPassword = null;
     this.lastSn = null;
@@ -606,7 +627,7 @@ export class ScooterClient {
     return match;
   }
 
-  async connect({ gen = "gen3", boardsMap = null, onEvent = () => {} } = {}) {
+  async connect({ gen = "gen2", boardsMap = null, onEvent = () => {} } = {}) {
     this._guardBusy();
     this.busy = true;
     try {

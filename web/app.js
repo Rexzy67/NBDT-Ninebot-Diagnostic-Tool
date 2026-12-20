@@ -8,7 +8,7 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
-const BUILD_VERSION = "2026.12.20-r7";
+const BUILD_VERSION = "2026.12.20-r8";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
@@ -507,8 +507,8 @@ function doForgetPassword() {
 // ---------------------------------------------------------------------------
 
 const initialPrefs = loadPrefs();
-el.protocol.value = initialPrefs.protocol === "gen2" ? "gen2" : "gen3";
-el.fragmentSize.value = String(initialPrefs.fragmentSize || 20);
+el.protocol.value = initialPrefs.protocol === "gen3" ? "gen3" : "gen2";
+el.fragmentSize.value = String(initialPrefs.fragmentSize || 64);
 el.rememberPassword.checked = Boolean(initialPrefs.rememberPassword);
 
 el.protocol.addEventListener("change", () => savePrefs({ protocol: el.protocol.value }));

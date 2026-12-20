@@ -8,15 +8,15 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>NBDT — Ninebot Diagnostic Tool</title>
-  <link rel="stylesheet" href="style.css?v=20261220r7" />
+  <link rel="stylesheet" href="style.css?v=20261220r8" />
   <script type="importmap">
   {
     "imports": {
-      "./ble.js": "./ble.js?v=20261220r7",
-      "./boards.js": "./boards.js?v=20261220r7",
-      "./nb-protocol.js": "./nb-protocol.js?v=20261220r7",
-      "./nb-crypto.js": "./nb-crypto.js?v=20261220r7",
-      "./storage.js": "./storage.js?v=20261220r7"
+      "./ble.js": "./ble.js?v=20261220r8",
+      "./boards.js": "./boards.js?v=20261220r8",
+      "./nb-protocol.js": "./nb-protocol.js?v=20261220r8",
+      "./nb-crypto.js": "./nb-crypto.js?v=20261220r8",
+      "./storage.js": "./storage.js?v=20261220r8"
     }
   }
   </script>
@@ -43,8 +43,8 @@
         <label>
           Protocol
           <select id="protocol">
-            <option value="gen3" selected>gen3 (X3 default — 0x5AB5)</option>
-            <option value="gen2">gen2 (legacy fallback — 0x5AA5)</option>
+            <option value="gen2" selected>gen2 (0x5AA5 — verified on Max G3)</option>
+            <option value="gen3">gen3 (0x5AB5 — fallback)</option>
           </select>
         </label>
       </div>
@@ -60,7 +60,7 @@
         <div class="row">
           <label>
             Write fragment size (bytes)
-            <input id="fragment-size" type="number" min="20" max="512" value="20" />
+            <input id="fragment-size" type="number" min="20" max="512" value="64" />
           </label>
           <p class="hint">If authentication times out on SET_PWD/AUTH (frames over one Bluetooth packet), raise this toward your negotiated MTU (e.g. 180).</p>
           <label>
@@ -146,9 +146,9 @@
   </main>
 
   <footer>
-    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r7</code> · crypto verified against the Python reference</span>
+    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r8</code> · crypto verified against the Python reference</span>
   </footer>
 
-  <script type="module" src="app.js?v=20261220r7"></script>
+  <script type="module" src="app.js?v=20261220r8"></script>
 </body>
 </html>

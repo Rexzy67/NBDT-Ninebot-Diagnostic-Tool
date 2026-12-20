@@ -380,10 +380,10 @@ await test("storage/prefs and sessions round-trip", () => {
     removeItem: (k) => mem.delete(k),
   };
 
-  assert.equal(loadPrefs(fakeStore).protocol, "gen3");
-  savePrefs({ protocol: "gen2", fragmentSize: 180, rememberPassword: true }, fakeStore);
+  assert.equal(loadPrefs(fakeStore).protocol, "gen2");
+  savePrefs({ protocol: "gen3", fragmentSize: 180, rememberPassword: true }, fakeStore);
   const p = loadPrefs(fakeStore);
-  assert.equal(p.protocol, "gen2");
+  assert.equal(p.protocol, "gen3");
   assert.equal(p.fragmentSize, 180);
   assert.equal(p.rememberPassword, true);
 
