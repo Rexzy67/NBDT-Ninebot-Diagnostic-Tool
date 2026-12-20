@@ -129,7 +129,7 @@ export async function requestScooter({ acceptAll = false } = {}) {
 // Characteristic discovery (port of find_characteristics)
 // ---------------------------------------------------------------------------
 
-export async function findCharacteristics(server, gen) {
+export async function findCharacteristics(server, gen, onEvent = () => {}) {
   const gen2 = normGen(gen) === "gen2";
   const order = gen2
     ? [
@@ -144,6 +144,16 @@ export async function findCharacteristics(server, gen) {
   for (const cand of order) {
     try {
       const svc = await server.getPrimaryService(cand.svc);
+      try {
+        const allChars = await svc.getCharacteristics();
+        for (const ch of allChars) {
+          const p = ch.properties || {};
+          const flags = ["read", "write", "writeWithoutResponse", "notify", "indicate"]
+            .filter((k) => p[k])
+            .join(",");
+          onEvent({ type: "info", msg: `  char ${ch.uuid} [${flags || "none"}]` });
+        }
+      } catch (_) {}
       const writeChar = await svc.getCharacteristic(cand.write);
       const notifyChar = await svc.getCharacteristic(cand.notify);
       return { writeChar, notifyChar, label: cand.label };
@@ -171,7 +181,7 @@ export async function readDeviceName(server) {
 // ---------------------------------------------------------------------------
 
 export class WebBleTransport {
-  constructor(notifyChar, writeChar, { fragmentSize = 20, onEvent = () => {} } = {}) {
+  constructor(notifyChar, writeChar, { fragmentSize = 20, writeMode = "auto", onEvent = () => {} } = {}) {
     this.notifyChar = notifyChar;
     this.writeChar = writeChar;
     this.fragmentSize = fragmentSize;
@@ -184,9 +194,14 @@ export class WebBleTransport {
     this._handler = (e) => this._onNotify(e);
     // Web Bluetooth characteristic.properties is a BluetoothCharacteristicProperties
     // object with boolean flags (NOT an Array). Calling .includes() throws TypeError.
-    this._useWriteNoResponse = Boolean(
-      writeChar.properties && writeChar.properties.writeWithoutResponse
-    );
+    const props = writeChar.properties || {};
+    if (writeMode === "withResponse") {
+      this._useWriteNoResponse = false;
+    } else if (writeMode === "withoutResponse") {
+      this._useWriteNoResponse = true;
+    } else {
+      this._useWriteNoResponse = Boolean(props.writeWithoutResponse);
+    }
   }
 
   get writeMode() {
@@ -350,11 +365,14 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
   crypto.setKey(btName, initialKey2);
 
   const frame = buildPreComm(g);
+  const preCommEnc = crypto.encrypt(frame);
+  onEvent({ type: "info", msg: `  TX PRE_COMM (${preCommEnc.length}B): ${bytesToHexSpace(preCommEnc)}` });
   onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(frame), len: frame.length, label: "PRE_COMM" });
-  await transport.send(crypto.encrypt(frame));
+  await transport.send(preCommEnc);
 
   const respEnc = await transport.recv(5000);
   const [respPlain, rc1] = crypto.decrypt(respEnc);
+  onEvent({ type: "info", msg: `  RX PRE_COMM (${respEnc.length}B, rc=${rc1}): ${bytesToHexSpace(respPlain)}` });
   onEvent({
     type: "frame",
     dir: "rx",
@@ -532,6 +550,7 @@ export class ScooterClient {
     this.authenticated = false;
     this.busy = false;
     this.fragmentSize = 20;
+    this.writeMode = "auto";
     this.lastPassword = null;
     this.lastSn = null;
     this.boardRoles = null;
@@ -595,9 +614,10 @@ export class ScooterClient {
       this.server = await this.device.gatt.connect();
       onEvent({ type: "info", msg: "GATT connected, discovering services..." });
 
-      const { writeChar, notifyChar, label: svcLabel } = await findCharacteristics(this.server, this.gen);
+      const { writeChar, notifyChar, label: svcLabel } = await findCharacteristics(this.server, this.gen, onEvent);
       this.transport = new WebBleTransport(notifyChar, writeChar, {
         fragmentSize: this.fragmentSize,
+        writeMode: this.writeMode,
         onEvent,
       });
       onEvent({
@@ -656,13 +676,34 @@ export class ScooterClient {
         }
         onEvent(ev);
       };
-      const { password, sn, hasStoredPwd } = await handshake(
-        this.transport,
-        this.crypto,
-        this.btName,
-        this.gen,
-        { storedPassword, onEvent: wrappedEvent }
-      );
+      const attemptHandshake = async (genToTry) => {
+        this.gen = genToTry;
+        const ecbInput = genToTry === "gen2" ? FW_DATA.subarray(0, 16) : new Uint8Array(16);
+        this.crypto = new NbCrypto(ecbInput);
+        return handshake(this.transport, this.crypto, this.btName, genToTry, {
+          storedPassword,
+          onEvent: wrappedEvent,
+        });
+      };
+
+      let result;
+      try {
+        result = await attemptHandshake(this.gen);
+      } catch (e) {
+        const msg = e && e.message ? e.message : String(e);
+        const isPreCommTimeout = /No response within/i.test(msg) && !this.transport?._closed;
+        if (isPreCommTimeout) {
+          const altGen = this.gen === "gen3" ? "gen2" : "gen3";
+          onEvent({
+            type: "warn",
+            msg: `No PRE_COMM reply with ${this.gen} — retrying once with ${altGen} framing...`,
+          });
+          result = await attemptHandshake(altGen);
+        } else {
+          throw e;
+        }
+      }
+      const { password, sn, hasStoredPwd } = result;
       this.authenticated = true;
       this.lastPassword = password;
       this.lastSn = sn;

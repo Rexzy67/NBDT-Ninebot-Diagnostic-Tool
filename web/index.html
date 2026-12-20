@@ -8,7 +8,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>NBDT — Ninebot Diagnostic Tool</title>
-  <link rel="stylesheet" href="style.css?v=20261220r3" />
+  <link rel="stylesheet" href="style.css?v=20261220r4" />
 </head>
 <body>
   <header>
@@ -52,6 +52,15 @@
             <input id="fragment-size" type="number" min="20" max="512" value="20" />
           </label>
           <p class="hint">If authentication times out on SET_PWD/AUTH (frames over one Bluetooth packet), raise this toward your negotiated MTU (e.g. 180).</p>
+          <label>
+            GATT write mode
+            <select id="write-mode">
+              <option value="auto" selected>Auto (prefer without response)</option>
+              <option value="withResponse">Force writeWithResponse</option>
+              <option value="withoutResponse">Force writeWithoutResponse</option>
+            </select>
+          </label>
+          <p class="hint">If PRE_COMM gets no response, try switching to <code>writeWithResponse</code> and reconnecting.</p>
         </div>
         <div id="saved-sessions-wrap" class="subpanel">
           <div class="subpanel-head">
@@ -125,9 +134,9 @@
   </main>
 
   <footer>
-    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r3</code> · crypto verified against the Python reference</span>
+    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r4</code> · crypto verified against the Python reference</span>
   </footer>
 
-  <script type="module" src="app.js?v=20261220r3"></script>
+  <script type="module" src="app.js?v=20261220r4"></script>
 </body>
 </html>

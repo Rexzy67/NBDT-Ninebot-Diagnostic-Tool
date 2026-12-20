@@ -8,13 +8,14 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
-const BUILD_VERSION = "2026.12.20-r3";
+const BUILD_VERSION = "2026.12.20-r4";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
   detectedModel: $("detected-model"),
   boardRoles: $("board-roles"),
   fragmentSize: $("fragment-size"),
+  writeMode: $("write-mode"),
   rememberPassword: $("remember-password"),
   manualPassword: $("manual-password"),
   savedSessions: $("saved-sessions"),
@@ -378,6 +379,7 @@ async function doConnect(acceptAll) {
     const gen = el.protocol.value;
     const frag = clampFragment();
     client.fragmentSize = frag;
+    client.writeMode = el.writeMode.value;
     savePrefs({ protocol: gen, fragmentSize: frag });
 
     log(acceptAll ? "Requesting any device…" : "Requesting scooter…");
