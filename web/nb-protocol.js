@@ -55,41 +55,48 @@ export let BOARD_BMS1 = DEFAULT_BOARDS.bms1;
 export let BOARD_BMS2 = DEFAULT_BOARDS.bms2;
 export let BOARD_HEP = DEFAULT_BOARDS.hep;
 
-// DIS dashboard registers (target BOARD_DIS)
-export const REG_SN = 0x10;
-export const REG_ALARM = 0x1c;
-export const REG_LEFT_MILEAGE = 0x25;
-export const REG_SPEED = 0x26;
-export const REG_TIME_FULL = 0x39;
-export const REG_RATED_SPEED = 0x48;
-export const REG_LIMIT_SPEED = 0x93;
-export const REG_WARN = 0x75;
-export const REG_BOOL = 0xb2;
-export const REG_BOOL2 = 0xaa;
-export const REG_BATTERY = 0xb5;
-export const REG_MILEAGE = 0xb7;
-export const REG_SINGLE_MILEAGE = 0xb9;
-export const REG_RUNNING_TIME = 0xba;
-export const REG_POWER = 0xbd;
+// X3 Generation Register Map (Max G3 HW 258, ZT3 Pro HW 256, F3 HW 259)
+// Ground truth from device command configs: on X3 scooters, vehicle state,
+// odometer, battery %, and mirrored firmware versions live on BOARD_VCU (0x16),
+// while TFT (0x23) exposes rTftV (0x01) and BLE (0x04) exposes rBleV (0x01).
 
-// DIS version registers
-export const REG_DIS_VERSION = 0x1a;
-export const REG_MCU_VERSION = 0x28;
-export const REG_BMS1_VERSION = 0x30;
-export const REG_BMS2_VERSION = 0x31;
-export const REG_ECU_VERSION = 0x4c;
+// VCU registers (target BOARD_VCU = 0x16)
+export const REG_SN = 0x10;             // rSN (14B)
+export const REG_ECU_VERSION = 0x17;    // rCtrlV (2B)
+export const REG_MCU_VERSION = 0x18;    // rMCUV (2B)
+export const REG_BMS1_VERSION = 0x19;   // rBmsV (2B)
+export const REG_BMS2_VERSION = 0x1a;   // rBms2V (2B)
+export const REG_BOOL = 0x1c;           // rBool (2B)
+export const REG_ECU_PN = 0x20;         // rPN (16B)
+export const REG_RATED_SPEED = 0x46;    // rGearSRMax (2B)
+export const REG_LIMIT_SPEED = 0x48;    // rGearSR (2B)
+export const REG_BATTERY = 0x55;        // rBattery (2B, %)
+export const REG_SPEED = 0x57;          // rSpeed (2B, 0.1 km/h)
+export const REG_ERROR_CODE = 0x58;     // rErrorCode (2B)
+export const REG_WARN_CODE = 0x59;      // rWarnCode (2B)
+export const REG_GEAR_MODE = 0x5a;      // rGearMode (2B)
+export const REG_LEFT_MILEAGE = 0x5f;   // rLeftMileage (2B, 0.1 km)
+export const REG_MILEAGE = 0x62;        // rMileage (4B, meters)
+export const REG_SINGLE_MILEAGE = 0x68; // rSingleMileage (2B, 0.01 km)
+export const REG_RUNNING_TIME = 0x69;   // rRunningTime (2B, seconds)
+export const REG_BODY_TEMP = 0x6b;      // rBodyTemp (2B)
 
-// VCU registers (target BOARD_VCU)
-export const REG_MAIN_POWER = 0x03;
-export const REG_ECU_PN = 0x28;
+// TFT / Display registers (target BOARD_DIS = 0x23)
+export const REG_DIS_VERSION = 0x01;    // rTftV (2B)
 
-// BLE registers (target BOARD_BLE)
-export const REG_BLE_VERSION = 0x68;
+// BLE registers (target BOARD_BLE = 0x04)
+export const REG_BLE_VERSION = 0x01;    // rBleV (2B)
 
-// BMS registers (target BOARD_BMS1 / BOARD_BMS2)
-export const REG_VOLTAGE = 0x1a;
-export const REG_BMS_CYCLE_COUNT = 0x1b;
-export const REG_BMS_SOC = 0x32;
+// MCU registers (target BOARD_MCU = 0x02)
+export const REG_MCU_PN = 0x10;         // rMCUPN (16B)
+
+// BMS registers (target BOARD_BMS1 = 0x07 / BOARD_BMS2 = 0x06)
+export const REG_BATTERY_SN = 0x02;     // rBatterySN (14B)
+export const REG_BMS_CYCLE_COUNT = 0x59;// rBmsCycleCountLT (2B)
+export const REG_VOLTAGE = 0x8c;        // rBMSVolt (2B, 0.01 V)
+export const REG_CURRENT = 0x8d;        // rBMSCur (2B, signed 0.01 A)
+export const REG_BMS_SOC = 0x8f;        // rBmsSOC (2B, %)
+export const REG_TIME_FULL = 0x94;      // rTimeFull (2B)
 
 export function normGen(gen) {
   return gen === "gen3" ? "gen3" : "gen2";
@@ -205,35 +212,37 @@ export function buildAuth(sn, gen = "gen2") {
 // Identification readers (Phase 1 info)
 // ---------------------------------------------------------------------------
 
-// Version registers are all mirrored on BOARD_DIS (except BLE version on
-// BOARD_BLE) — matches backend/vendor/nb_protocol.py verbatim.
-export const buildReadSn = (gen = "gen2") => buildRead(BOARD_DIS, REG_SN, 14, gen);
-export const buildReadEcuPn = (gen = "gen2") => buildRead(BOARD_VCU, REG_ECU_PN, 14, gen);
+// X3 identification readers (Max G3, ZT3 Pro, F3 / F3 Pro)
+export const buildReadSn = (gen = "gen2") => buildRead(BOARD_VCU, REG_SN, 14, gen);
+export const buildReadEcuPn = (gen = "gen2") => buildRead(BOARD_VCU, REG_ECU_PN, 16, gen);
+export const buildReadMcuPn = (gen = "gen2") => buildRead(BOARD_MCU, REG_MCU_PN, 16, gen);
+export const buildReadBatterySn = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_BATTERY_SN, 14, gen);
 export const buildReadDisVersion = (gen = "gen2") => buildRead(BOARD_DIS, REG_DIS_VERSION, 2, gen);
-export const buildReadMcuVersion = (gen = "gen2") => buildRead(BOARD_DIS, REG_MCU_VERSION, 2, gen);
 export const buildReadBleVersion = (gen = "gen2") => buildRead(BOARD_BLE, REG_BLE_VERSION, 2, gen);
-export const buildReadEcuVersion = (gen = "gen2") => buildRead(BOARD_DIS, REG_ECU_VERSION, 2, gen);
-export const buildReadBms1Version = (gen = "gen2") => buildRead(BOARD_DIS, REG_BMS1_VERSION, 2, gen);
-export const buildReadBms2Version = (gen = "gen2") => buildRead(BOARD_DIS, REG_BMS2_VERSION, 2, gen);
+export const buildReadEcuVersion = (gen = "gen2") => buildRead(BOARD_VCU, REG_ECU_VERSION, 2, gen);
+export const buildReadMcuVersion = (gen = "gen2") => buildRead(BOARD_VCU, REG_MCU_VERSION, 2, gen);
+export const buildReadBms1Version = (gen = "gen2") => buildRead(BOARD_VCU, REG_BMS1_VERSION, 2, gen);
+export const buildReadBms2Version = (gen = "gen2") => buildRead(BOARD_VCU, REG_BMS2_VERSION, 2, gen);
 
-// Read-only dashboard / telemetry reads (ported from nb_protocol.py)
-export const buildReadMainPower = (gen = "gen2") => buildRead(BOARD_VCU, REG_MAIN_POWER, 2, gen);
-export const buildReadBattery = (gen = "gen2") => buildRead(BOARD_DIS, REG_BATTERY, 2, gen);
-export const buildReadSpeedLive = (gen = "gen2") => buildRead(BOARD_DIS, REG_SPEED, 2, gen);
-export const buildReadLeftMileage = (gen = "gen2") => buildRead(BOARD_DIS, REG_LEFT_MILEAGE, 2, gen);
-export const buildReadSpeedLimit = (gen = "gen2") => buildRead(BOARD_DIS, REG_LIMIT_SPEED, 2, gen);
-export const buildReadRatedSpeed = (gen = "gen2") => buildRead(BOARD_DIS, REG_RATED_SPEED, 2, gen);
-export const buildReadMileage = (gen = "gen2") => buildRead(BOARD_DIS, REG_MILEAGE, 4, gen);
-export const buildReadSingleMileage = (gen = "gen2") => buildRead(BOARD_DIS, REG_SINGLE_MILEAGE, 2, gen);
-export const buildReadRunningTime = (gen = "gen2") => buildRead(BOARD_DIS, REG_RUNNING_TIME, 2, gen);
-export const buildReadPower = (gen = "gen2") => buildRead(BOARD_DIS, REG_POWER, 2, gen);
-export const buildReadAlarm = (gen = "gen2") => buildRead(BOARD_DIS, REG_ALARM, 2, gen);
-export const buildReadTimeFull = (gen = "gen2") => buildRead(BOARD_DIS, REG_TIME_FULL, 2, gen);
-export const buildReadBool = (gen = "gen2") => buildRead(BOARD_DIS, REG_BOOL, 2, gen);
-export const buildReadBool2 = (gen = "gen2") => buildRead(BOARD_DIS, REG_BOOL2, 2, gen);
+// Read-only X3 dashboard / BMS telemetry reads
+export const buildReadBattery = (gen = "gen2") => buildRead(BOARD_VCU, REG_BATTERY, 2, gen);
+export const buildReadSpeedLive = (gen = "gen2") => buildRead(BOARD_VCU, REG_SPEED, 2, gen);
+export const buildReadLeftMileage = (gen = "gen2") => buildRead(BOARD_VCU, REG_LEFT_MILEAGE, 2, gen);
+export const buildReadSpeedLimit = (gen = "gen2") => buildRead(BOARD_VCU, REG_LIMIT_SPEED, 2, gen);
+export const buildReadRatedSpeed = (gen = "gen2") => buildRead(BOARD_VCU, REG_RATED_SPEED, 2, gen);
+export const buildReadMileage = (gen = "gen2") => buildRead(BOARD_VCU, REG_MILEAGE, 4, gen);
+export const buildReadSingleMileage = (gen = "gen2") => buildRead(BOARD_VCU, REG_SINGLE_MILEAGE, 2, gen);
+export const buildReadRunningTime = (gen = "gen2") => buildRead(BOARD_VCU, REG_RUNNING_TIME, 2, gen);
+export const buildReadBodyTemp = (gen = "gen2") => buildRead(BOARD_VCU, REG_BODY_TEMP, 2, gen);
+export const buildReadErrorCode = (gen = "gen2") => buildRead(BOARD_VCU, REG_ERROR_CODE, 2, gen);
+export const buildReadWarnCode = (gen = "gen2") => buildRead(BOARD_VCU, REG_WARN_CODE, 2, gen);
+export const buildReadGearMode = (gen = "gen2") => buildRead(BOARD_VCU, REG_GEAR_MODE, 2, gen);
+export const buildReadBool = (gen = "gen2") => buildRead(BOARD_VCU, REG_BOOL, 2, gen);
 export const buildReadVoltage = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_VOLTAGE, 2, gen);
+export const buildReadCurrent = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_CURRENT, 2, gen);
 export const buildReadCycleCount = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_BMS_CYCLE_COUNT, 2, gen);
 export const buildReadBmsSoc = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_BMS_SOC, 2, gen);
+export const buildReadTimeFull = (gen = "gen2", bms = BOARD_BMS1) => buildRead(bms, REG_TIME_FULL, 2, gen);
 
 // ---------------------------------------------------------------------------
 // Version formatting (matches segway_ble_client.fmt_version)

@@ -8,12 +8,14 @@ import { NbCrypto, FW_DATA, generatePassword, bytesToHex } from "./nb-crypto.js"
 import {
   normGen, parseFrame, buildPreComm, buildSetPwd, buildAuth,
   CMD_PRE_COMM, CMD_SET_PWD, CMD_AUTH, CMD_READ_RESP,
-  buildReadSn, buildReadEcuPn, buildReadDisVersion, buildReadMcuVersion,
-  buildReadBleVersion, buildReadEcuVersion, buildReadBms1Version, buildReadBms2Version,
-  buildReadMainPower, buildReadBattery, buildReadSpeedLive, buildReadLeftMileage,
+  buildReadSn, buildReadEcuPn, buildReadMcuPn, buildReadBatterySn,
+  buildReadDisVersion, buildReadMcuVersion, buildReadBleVersion,
+  buildReadEcuVersion, buildReadBms1Version, buildReadBms2Version,
+  buildReadBattery, buildReadSpeedLive, buildReadLeftMileage,
   buildReadSpeedLimit, buildReadRatedSpeed, buildReadMileage, buildReadSingleMileage,
-  buildReadRunningTime, buildReadPower, buildReadAlarm, buildReadTimeFull,
-  buildReadBool, buildReadBool2, buildReadVoltage, buildReadCycleCount, buildReadBmsSoc,
+  buildReadRunningTime, buildReadBodyTemp, buildReadErrorCode, buildReadWarnCode,
+  buildReadGearMode, buildReadTimeFull, buildReadBool,
+  buildReadVoltage, buildReadCurrent, buildReadCycleCount, buildReadBmsSoc,
   bytesToHexSpace, fmtVersion, setBoards, resetBoards, getBoards,
 } from "./nb-protocol.js";
 import { matchModelBySn, describeRoles, formatDetectedModel } from "./boards.js";
@@ -129,14 +131,12 @@ export async function requestScooter({ acceptAll = false } = {}) {
 // Characteristic discovery (port of find_characteristics)
 // ---------------------------------------------------------------------------
 
-export async function findCharacteristics(server, _gen, onEvent = () => {}) {
-  // Always prefer Nordic UART first — real X3 hardware (Max G3 1CGBF2620C0838)
-  // explicitly advertises 6e400001-b5a3-f393-e0a9-e50e24dcca9e while also
-  // exposing the Ninebot Custom service (which ignores PRE_COMM).
-  const order = [
-    { svc: NORDIC_SERVICE, write: NORDIC_WRITE, notify: NORDIC_NOTIFY, label: "Nordic UART" },
-    { svc: NB_SERVICE, write: NB_WRITE, notify: NB_NOTIFY, label: "Ninebot Custom" },
-  ];
+export async function findCharacteristics(server, _gen, onEvent = () => {}, servicePref = "auto") {
+  const nordic = { svc: NORDIC_SERVICE, write: NORDIC_WRITE, notify: NORDIC_NOTIFY, label: "Nordic UART" };
+  const ninebot = { svc: NB_SERVICE, write: NB_WRITE, notify: NB_NOTIFY, label: "Ninebot Custom" };
+  // Default prefers Nordic UART (verified on Max G3 1CGBF2620C0838 for both
+  // PRE_COMM and SET_PWD); Advanced UI allows preferring Ninebot Custom.
+  const order = servicePref === "ninebot" ? [ninebot, nordic] : [nordic, ninebot];
 
   for (const cand of order) {
     try {
@@ -281,7 +281,8 @@ export class WebBleTransport {
     else this._queue.push(frame);
   }
 
-  _flushQueue() {
+  flush() {
+    this._rxBuffer = new Uint8Array(0);
     this._queue.length = 0;
   }
 
@@ -305,7 +306,7 @@ export class WebBleTransport {
       } else {
         await this.writeChar.writeValue(chunk);
       }
-      if (off + fs < d.length) await sleep(10);
+      if (off + fs < d.length) await sleep(20);
     }
   }
 
@@ -331,7 +332,7 @@ export class WebBleTransport {
 // Encrypt → send → receive → decrypt one frame (port of send_and_recv)
 // ---------------------------------------------------------------------------
 
-export async function sendAndRecvFrame(transport, crypto, frame, timeoutMs = 1500, { onEvent = () => {} } = {}) {
+export async function sendAndRecvFrame(transport, crypto, frame, timeoutMs = 2000, { onEvent = () => {} } = {}) {
   onEvent({
     type: "frame",
     dir: "tx",
@@ -340,70 +341,106 @@ export async function sendAndRecvFrame(transport, crypto, frame, timeoutMs = 150
   });
   const encrypted = crypto.encrypt(frame);
   await transport.send(encrypted);
-  const respEnc = await transport.recv(timeoutMs);
-  const [plain, rc] = crypto.decrypt(respEnc);
-  onEvent({
-    type: "frame",
-    dir: "rx",
-    hex: bytesToHexSpace(plain),
-    len: plain.length,
-    rc,
-  });
-  if (rc !== 0) {
-    onEvent({ type: "warn", msg: `Decrypt integrity mismatch (rc=${rc}): ${bytesToHexSpace(plain)}` });
+
+  const deadline = Date.now() + timeoutMs;
+  let lastPlain = null;
+  let lastRc = 1;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    const rem = deadline - Date.now();
+    if (rem <= 0) break;
+    const respEnc = await transport.recv(rem);
+    const [plain, rc] = crypto.decrypt(respEnc);
+    lastPlain = plain;
+    lastRc = rc;
+    onEvent({
+      type: "frame",
+      dir: "rx",
+      hex: bytesToHexSpace(plain),
+      len: plain.length,
+      rc,
+    });
+    if (rc === 0) {
+      return { frame: parseFrame(plain), rc: 0, plain };
+    }
+    onEvent({
+      type: "warn",
+      msg: `Discarding stale/unauthenticated frame (rc=${rc}): ${bytesToHexSpace(respEnc)}`,
+    });
   }
-  return { frame: parseFrame(plain), rc, plain };
+  return { frame: null, rc: lastRc, plain: lastPlain };
 }
 
 // ---------------------------------------------------------------------------
-// Handshake — 3-phase Encryption2 (port of segway_ble_client.handshake)
+// Handshake — 3-phase Encryption2 (aligned with NootNooot handshake.dart)
 // ---------------------------------------------------------------------------
 
 export async function handshake(transport, crypto, btNameStr, gen = "gen2",
-                                { storedPassword = null, onEvent = () => {} } = {}) {
+                                { storedPassword = null, preCommRetries = 3, onEvent = () => {} } = {}) {
   const btName = asciiBytes(btNameStr);
   const g = normGen(gen);
   const initialKey2 = g === "gen2" ? FW_DATA : null;
 
   // ── Phase 1: PRE_COMM ──
   onEvent({ type: "info", msg: `Phase 1: PRE_COMM (${g})` });
-  crypto.resetSn();
-  crypto.setKey(btName, initialKey2);
+  const preCommFrame = buildPreComm(g);
+  let resp = null;
+  let lastPrePlain = null;
 
-  const frame = buildPreComm(g);
-  const preCommEnc = crypto.encrypt(frame);
-  onEvent({ type: "info", msg: `  TX PRE_COMM (${preCommEnc.length}B): ${bytesToHexSpace(preCommEnc)}` });
-  onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(frame), len: frame.length, label: "PRE_COMM" });
-  await transport.send(preCommEnc);
+  for (let attempt = 1; attempt <= preCommRetries; attempt++) {
+    crypto.resetSn();
+    crypto.setKey(btName, initialKey2);
+    const preCommEnc = crypto.encrypt(preCommFrame);
+    onEvent({
+      type: "info",
+      msg: `  TX PRE_COMM #${attempt} (${preCommEnc.length}B): ${bytesToHexSpace(preCommEnc)}`,
+    });
+    onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(preCommFrame), len: preCommFrame.length, label: "PRE_COMM" });
+    await transport.send(preCommEnc);
 
-  const respEnc = await transport.recv(5000);
-  const [respPlain, rc1] = crypto.decrypt(respEnc);
-  onEvent({ type: "info", msg: `  RX PRE_COMM (${respEnc.length}B, rc=${rc1}): ${bytesToHexSpace(respPlain)}` });
-  onEvent({
-    type: "frame",
-    dir: "rx",
-    hex: bytesToHexSpace(respPlain),
-    len: respPlain.length,
-    rc: rc1,
-    label: "PRE_COMM",
-  });
-  if (rc1 !== 0) {
-    onEvent({ type: "warn", msg: `PRE_COMM decrypt checksum/tag mismatch (rc=${rc1})` });
+    try {
+      const respEnc = await transport.recv(2500);
+      const [respPlain, rc1] = crypto.decrypt(respEnc);
+      lastPrePlain = respPlain;
+      onEvent({
+        type: "info",
+        msg: `  RX PRE_COMM (${respEnc.length}B, rc=${rc1}): ${bytesToHexSpace(respPlain)}`,
+      });
+      onEvent({
+        type: "frame",
+        dir: "rx",
+        hex: bytesToHexSpace(respPlain),
+        len: respPlain.length,
+        rc: rc1,
+        label: "PRE_COMM",
+      });
+      if (eq(respPlain, preCommFrame)) {
+        throw new Error(
+          "Device echoed the PRE_COMM frame unchanged — it rejected the handshake. " +
+          `Used device name '${btNameStr}' as key. Disconnect, wait 3s, and reconnect.`
+        );
+      }
+      if (rc1 !== 0) {
+        onEvent({ type: "warn", msg: `PRE_COMM attempt ${attempt}: checksum mismatch (rc=${rc1}), retrying...` });
+        continue;
+      }
+      const parsed = parseFrame(respPlain);
+      if (parsed && parsed.cmd === CMD_PRE_COMM && parsed.data.length >= 30) {
+        resp = parsed;
+        break;
+      }
+      onEvent({ type: "warn", msg: `PRE_COMM attempt ${attempt}: unexpected frame, retrying...` });
+    } catch (err) {
+      if (transport._closed) throw err;
+      if (/echoed the PRE_COMM/i.test(err.message)) throw err;
+      if (attempt === preCommRetries) throw err;
+      onEvent({ type: "warn", msg: `PRE_COMM attempt ${attempt}/${preCommRetries} timed out, retrying...` });
+    }
   }
 
-  if (eq(respPlain, frame)) {
+  if (!resp || resp.cmd !== CMD_PRE_COMM || resp.data.length < 30) {
     throw new Error(
-      "Device echoed the PRE_COMM frame unchanged — it rejected the handshake. " +
-      `Used device name '${btNameStr}' as key. Verify it matches the scooter's exact serial/advertised name, ` +
-      "or the scooter may use V3Auth (newest models), which is not supported."
+      `Invalid PRE_COMM response: ${lastPrePlain ? bytesToHexSpace(lastPrePlain) : "none"}`
     );
-  }
-  const resp = parseFrame(respPlain);
-  if (!resp || resp.cmd !== CMD_PRE_COMM) {
-    throw new Error(`Invalid PRE_COMM response: ${bytesToHexSpace(respPlain)}`);
-  }
-  if (resp.data.length < 30) {
-    throw new Error(`PRE_COMM data too short (${resp.data.length} bytes, expected >= 30)`);
   }
 
   const auth = resp.data.slice(0, 16);
@@ -418,153 +455,205 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
   }
 
   crypto.setAuthParam(auth);
-  crypto.startSn();
+  crypto.startSn(); // counter = 1 -> next encrypt uses counter = 2
 
   // ── Phase 2: SET_PWD ──
   let password = storedPassword && storedPassword.length >= 16 ? storedPassword.subarray(0, 16) : null;
   if (password) {
-    onEvent({ type: "info", msg: "Using stored/provided password (skipping SET_PWD button press)." });
+    onEvent({ type: "info", msg: "Using stored/provided password (skipping SET_PWD; AUTH will use counter=2)." });
   } else {
-    if (hasStoredPwd) {
-      onEvent({
-        type: "warn",
-        msg: "Scooter reports an existing paired password, but none is saved here. Attempting SET_PWD anyway (may fail without resetting/pairing or providing the hex password).",
-      });
-    }
     onEvent({ type: "info", msg: "Phase 2: SET_PWD" });
+    // Show the button-press banner IMMEDIATELY (0ms delay) — the Max G3 only
+    // keeps its pairing confirmation window open for ~8 seconds!
+    onEvent({
+      type: "prompt",
+      msg: "Press the power button on the scooter NOW to confirm pairing",
+    });
+
     crypto.setKey(btName, auth);
-    password = generatePassword(auth); // 16 bytes; session password
+    password = generatePassword(auth); // 16-byte session password
     const pwdFrame = buildSetPwd(password, g);
+
+    // Send SET_PWD ONCE (counter = 2), matching NootNooot's handshake.dart and
+    // authentication.md ("In the normal flow, SET_PWD uses counter 2 and AUTH
+    // uses counter 3"). Re-sending every 1.5s increments the counter to 3,4,5
+    // and triggers a rejection / counter desync on Max G3.
+    const pwdEnc = crypto.encrypt(pwdFrame);
+    onEvent({
+      type: "info",
+      msg: `  TX SET_PWD (ctr=${crypto.counter}, ${pwdEnc.length}B): ${bytesToHexSpace(pwdEnc)}`,
+    });
+    onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD" });
+    await transport.send(pwdEnc);
+
     const deadline = Date.now() + 60000;
-    let prompted = false;
-    for (;;) {
+    let lastSendTime = Date.now();
+    let accepted = false;
+
+    while (Date.now() < deadline) {
       if (transport._closed) {
         throw transport._closeReason || new Error("SET_PWD aborted: scooter disconnected");
       }
-      onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD" });
-      await transport.send(crypto.encrypt(pwdFrame));
-      let resp2 = null;
+      const rem = Math.min(2000, deadline - Date.now());
+      if (rem <= 0) break;
+
+      let e2;
       try {
-        const e2 = await transport.recv(1500);
-        const [p2, rc2] = crypto.decrypt(e2);
-        onEvent({
-          type: "frame",
-          dir: "rx",
-          hex: bytesToHexSpace(p2),
-          len: p2.length,
-          rc: rc2,
-          label: "SET_PWD",
-        });
-        onEvent({
-          type: rc2 === 0 ? "info" : "warn",
-          msg: `  RX SET_PWD (${e2.length}B, rc=${rc2}): ${bytesToHexSpace(p2)}`,
-        });
-        if (rc2 !== 0) {
-          onEvent({ type: "warn", msg: `  RX SET_PWD raw wire: ${bytesToHexSpace(e2)}` });
-          // Diagnostic: check whether the scooter replied using an alternate key
-          const alts = [
-            ["name+FW_DATA", btName, FW_DATA],
-            ["password+auth", password, auth],
-            ["name+null", btName, null],
-          ];
-          for (const [altLabel, ak1, ak2] of alts) {
-            const probe = new NbCrypto(crypto.ecbInput);
-            probe.setAuthParam(auth);
-            probe.setKey(ak1, ak2);
-            const [ap, arc] = probe.decrypt(e2);
-            if (arc === 0) {
-              onEvent({ type: "ok", msg: `  (decoded with ${altLabel}, rc=0): ${bytesToHexSpace(ap)}` });
-              break;
-            }
-          }
-          onEvent({ type: "warn", msg: `SET_PWD decrypt tag mismatch (rc=${rc2})` });
-        }
-        resp2 = parseFrame(p2);
+        e2 = await transport.recv(rem);
       } catch (err) {
         if (transport._closed) throw err;
-        /* timeout — keep retrying until button pressed */
+        // Only re-send SET_PWD if 12s elapsed with no acceptance (in case the
+        // initial BLE write was dropped on air), avoiding rapid counter spam.
+        if (Date.now() - lastSendTime >= 12000 && Date.now() < deadline) {
+          const retryEnc = crypto.encrypt(pwdFrame);
+          lastSendTime = Date.now();
+          onEvent({
+            type: "warn",
+            msg: `  Re-sending SET_PWD (ctr=${crypto.counter}) — press the scooter's power button...`,
+          });
+          onEvent({ type: "frame", dir: "tx", hex: bytesToHexSpace(pwdFrame), len: pwdFrame.length, label: "SET_PWD" });
+          await transport.send(retryEnc);
+        }
+        continue;
       }
-      if (resp2 && resp2.cmd !== CMD_SET_PWD) {
-        throw new Error(`Invalid SET_PWD response (cmd=0x${resp2.cmd.toString(16)})`);
+
+      const [p2, rc2] = crypto.decrypt(e2);
+      onEvent({
+        type: "frame",
+        dir: "rx",
+        hex: bytesToHexSpace(p2),
+        len: p2.length,
+        rc: rc2,
+        label: "SET_PWD",
+      });
+      onEvent({
+        type: rc2 === 0 ? "info" : "warn",
+        msg: `  RX SET_PWD (${e2.length}B, rc=${rc2}): ${bytesToHexSpace(p2)}`,
+      });
+
+      if (rc2 !== 0) {
+        // Never parseFrame() on an unauthenticated (rc != 0) payload — random
+        // decrypted bytes can hit byte[4] == 0x3E and throw a false error.
+        // Note: if the scooter was powered off or rejected overwrite of an
+        // existing paired password, it sends a frame keyed with its old
+        // stored_password (rc=1 to us). Keep listening for a valid rc=0 reply.
+        onEvent({
+          type: "warn",
+          msg: `  Ignored frame with MAC mismatch (rc=${rc2}, wire: ${bytesToHexSpace(e2)}). Make sure the scooter display is awake/unlocked and press the power button.`,
+        });
+        continue;
       }
-      if (resp2 && resp2.index === 1) break;
-      if (!prompted) {
-        onEvent({ type: "prompt", msg: "Press the power button on the scooter" });
-        prompted = true;
+
+      const resp2 = parseFrame(p2);
+      if (!resp2 || resp2.cmd !== CMD_SET_PWD) {
+        onEvent({ type: "warn", msg: "  Ignored non-SET_PWD frame during pairing wait." });
+        continue;
       }
-      if (Date.now() > deadline) {
-        throw new Error("SET_PWD: power button not pressed within 60s");
+      if (resp2.index === 0) {
+        onEvent({ type: "info", msg: "  Scooter waiting for power button confirmation (index=0)..." });
+        continue;
       }
-      await sleep(500);
+      if (resp2.index === 1) {
+        accepted = true;
+        break;
+      }
+      throw new Error(`SET_PWD rejected by scooter (index=${resp2.index})`);
     }
+
+    if (!accepted) {
+      throw new Error("SET_PWD: power button confirmation not received within 60s");
+    }
+
     onEvent({ type: "info", msg: "Password accepted!" });
     onEvent({ type: "password", password, sn: snStr });
     onEvent({ type: "info", msg: `  password: ${bytesToHex(password)}` });
-    await sleep(150);
   }
 
   // ── Phase 3: AUTH ──
+  // Per authentication.md: AUTH uses key = SHA-1(password || auth), counter = 3
+  // (or counter = 2 when SET_PWD was skipped), up to 3 attempts × 2.5s timeout.
   onEvent({ type: "info", msg: "Phase 3: AUTH" });
   const authFrame = buildAuth(sn, g);
   let resp3 = null;
   let lastRc = null;
-  for (const [label, k1, k2] of [["password+auth", password, auth], ["name+auth", btName, auth]]) {
+
+  const authPlan = [
+    ["password+auth", password, auth, 3],
+    ["name+auth", btName, auth, 1],
+  ];
+
+  for (const [label, k1, k2, maxTries] of authPlan) {
     crypto.setKey(k1, k2);
-    const authEnc = crypto.encrypt(authFrame);
-    onEvent({
-      type: "info",
-      msg: `  TX AUTH [${label}] (${authEnc.length}B): ${bytesToHexSpace(authEnc)}`,
-    });
-    onEvent({
-      type: "frame",
-      dir: "tx",
-      hex: bytesToHexSpace(authFrame),
-      len: authFrame.length,
-      label: `AUTH (${label})`,
-    });
-    await transport.send(authEnc);
-    let e3;
-    try {
-      e3 = await transport.recv(4000);
-    } catch (err) {
-      if (transport._closed) throw err;
-      onEvent({ type: "warn", msg: `AUTH: no reply with key ${label}` });
-      continue;
+    for (let attempt = 1; attempt <= maxTries; attempt++) {
+      const authEnc = crypto.encrypt(authFrame);
+      onEvent({
+        type: "info",
+        msg: `  TX AUTH [${label} #${attempt}] (ctr=${crypto.counter}, ${authEnc.length}B): ${bytesToHexSpace(authEnc)}`,
+      });
+      onEvent({
+        type: "frame",
+        dir: "tx",
+        hex: bytesToHexSpace(authFrame),
+        len: authFrame.length,
+        label: `AUTH (${label})`,
+      });
+      await transport.send(authEnc);
+
+      const attemptDeadline = Date.now() + 2500;
+      while (Date.now() < attemptDeadline) {
+        const rem = attemptDeadline - Date.now();
+        if (rem <= 0) break;
+        let e3;
+        try {
+          e3 = await transport.recv(rem);
+        } catch (err) {
+          if (transport._closed) throw err;
+          onEvent({ type: "warn", msg: `AUTH: no reply with key ${label} (attempt ${attempt}/${maxTries})` });
+          break;
+        }
+        const [p3, rc3] = crypto.decrypt(e3);
+        lastRc = rc3;
+        onEvent({
+          type: rc3 === 0 ? "info" : "warn",
+          msg: `  RX AUTH [${label}] (${e3.length}B, rc=${rc3}): ${bytesToHexSpace(p3)}`,
+        });
+        onEvent({
+          type: "frame",
+          dir: "rx",
+          hex: bytesToHexSpace(p3),
+          len: p3.length,
+          rc: rc3,
+          label: `AUTH (${label})`,
+        });
+        if (rc3 !== 0) {
+          onEvent({ type: "warn", msg: `  AUTH: discarding frame with MAC mismatch (rc=${rc3})` });
+          continue;
+        }
+        const parsed = parseFrame(p3);
+        if (!parsed || parsed.cmd !== CMD_AUTH) {
+          onEvent({ type: "warn", msg: "  AUTH: discarding non-AUTH frame" });
+          continue;
+        }
+        resp3 = parsed;
+        break;
+      }
+      if (resp3) break;
     }
-    const [p3, rc3] = crypto.decrypt(e3);
-    lastRc = rc3;
-    onEvent({
-      type: rc3 === 0 ? "info" : "warn",
-      msg: `  RX AUTH [${label}] (${e3.length}B, rc=${rc3}): ${bytesToHexSpace(p3)}`,
-    });
-    onEvent({
-      type: "frame",
-      dir: "rx",
-      hex: bytesToHexSpace(p3),
-      len: p3.length,
-      rc: rc3,
-      label: `AUTH (${label})`,
-    });
-    const parsed = parseFrame(p3);
-    if (rc3 !== 0 || !parsed || parsed.cmd !== CMD_AUTH) {
-      onEvent({ type: "warn", msg: `AUTH: invalid/undecryptable reply with key ${label} (rc=${rc3})` });
-      continue;
-    }
-    resp3 = parsed;
-    break;
+    if (resp3) break;
   }
+
   if (!resp3 || resp3.cmd !== CMD_AUTH) {
     const hint = storedPassword
-      ? " (the saved password may be stale — clear it and re-pair)"
+      ? " (saved password may be stale — tap 'Forget saved password' and re-authenticate)"
       : lastRc === 1
         ? " (decryption tag mismatch)"
         : "";
-    throw new Error(`AUTH: no valid response with either key${hint}`);
+    throw new Error(`AUTH: no valid response${hint}`);
   }
   if (resp3.index !== 1) {
     throw new Error(
       `AUTH rejected (index=${resp3.index}).` +
-      (storedPassword ? " Clear the saved password and re-authenticate." : "")
+      (storedPassword ? " Tap 'Forget saved password' and re-authenticate." : "")
     );
   }
 
@@ -588,8 +677,9 @@ export class ScooterClient {
     this.connected = false;
     this.authenticated = false;
     this.busy = false;
-    this.fragmentSize = 64;
+    this.fragmentSize = 20;
     this.writeMode = "auto";
+    this.servicePref = "auto";
     this.lastPassword = null;
     this.lastSn = null;
     this.boardRoles = null;
@@ -656,7 +746,7 @@ export class ScooterClient {
       onEvent({ type: "info", msg: "GATT connected, discovering services..." });
 
       const { writeChar, notifyChar, writeChars, notifyChars, label: svcLabel } =
-        await findCharacteristics(this.server, this.gen, onEvent);
+        await findCharacteristics(this.server, this.gen, onEvent, this.servicePref);
       this.writeChars = writeChars || [writeChar];
       this.notifyChars = notifyChars || [notifyChar];
       this.transport = new WebBleTransport(notifyChar, writeChar, {
@@ -672,6 +762,9 @@ export class ScooterClient {
 
       const advName = this.device.name || null;
       const gattName = await readDeviceName(this.server);
+      // Drain any stale cached notifications & let the BLE firmware settle
+      await sleep(200);
+      this.transport.flush();
       if (advName && gattName && advName !== gattName) {
         onEvent({
           type: "warn",
@@ -720,34 +813,16 @@ export class ScooterClient {
         }
         onEvent(ev);
       };
-      const attemptHandshake = async (genToTry) => {
-        this.gen = genToTry;
-        const ecbInput = genToTry === "gen2" ? FW_DATA.subarray(0, 16) : new Uint8Array(16);
-        this.crypto = new NbCrypto(ecbInput);
-        return handshake(this.transport, this.crypto, this.btName, genToTry, {
-          storedPassword,
-          onEvent: wrappedEvent,
-        });
-      };
-
-      let result;
-      try {
-        result = await attemptHandshake(this.gen);
-      } catch (e) {
-        const msg = e && e.message ? e.message : String(e);
-        const isPreCommTimeout = /No response within/i.test(msg) && !this.transport?._closed;
-        if (isPreCommTimeout) {
-          const altGen = this.gen === "gen3" ? "gen2" : "gen3";
-          onEvent({
-            type: "warn",
-            msg: `No PRE_COMM reply with ${this.gen} — retrying once with ${altGen} framing...`,
-          });
-          result = await attemptHandshake(altGen);
-        } else {
-          throw e;
-        }
-      }
-      const { password, sn, hasStoredPwd } = result;
+      this.transport.flush();
+      const ecbInput = this.gen === "gen2" ? FW_DATA.subarray(0, 16) : new Uint8Array(16);
+      this.crypto = new NbCrypto(ecbInput);
+      const { password, sn, hasStoredPwd } = await handshake(
+        this.transport,
+        this.crypto,
+        this.btName,
+        this.gen,
+        { storedPassword, onEvent: wrappedEvent }
+      );
       this.authenticated = true;
       this.lastPassword = password;
       this.lastSn = sn;
@@ -826,18 +901,20 @@ export class ScooterClient {
     try {
       const { readBytes, readU16 } = this._makeReaders(onEvent);
 
-      const snData = await readBytes(buildReadSn(this.gen), 4, "Serial number");
-      const ecuPn = await readBytes(buildReadEcuPn(this.gen), 4, "ECU part number");
-      const disVer = await readU16(buildReadDisVersion(this.gen), "Display version");
-      const mcuVer = await readU16(buildReadMcuVersion(this.gen), "MCU version");
+      const snData = await readBytes(buildReadSn(this.gen), 4, "Serial number (VCU)");
+      const ecuPn = await readBytes(buildReadEcuPn(this.gen), 4, "VCU part number");
+      const mcuPn = await readBytes(buildReadMcuPn(this.gen), 4, "MCU part number");
+      const batSn = await readBytes(buildReadBatterySn(this.gen), 4, "Battery 1 serial");
+      const disVer = await readU16(buildReadDisVersion(this.gen), "Display (TFT) version");
       const bleVer = await readU16(buildReadBleVersion(this.gen), "BLE version");
-      const ecuVer = await readU16(buildReadEcuVersion(this.gen), "ECU version");
+      const ecuVer = await readU16(buildReadEcuVersion(this.gen), "VCU version");
+      const mcuVer = await readU16(buildReadMcuVersion(this.gen), "MCU version");
       const bms1Ver = await readU16(buildReadBms1Version(this.gen), "BMS1 version");
       const bms2Ver = await readU16(buildReadBms2Version(this.gen), "BMS2 version");
 
-      const serialNumber = snData ? decodeAscii(snData) : null;
+      const serialNumber = snData ? decodeAscii(snData) : (this.lastSn ? decodeAscii(this.lastSn) : null);
       if (serialNumber) {
-        this._applyAutoBoard(serialNumber, "DIS SN", onEvent);
+        this._applyAutoBoard(serialNumber, "VCU SN", onEvent);
       }
       const m = this.detectedModel;
       return {
@@ -849,6 +926,8 @@ export class ScooterClient {
           stock_speed: m ? m.speed : null,
           serial_number: serialNumber,
           ecu_part_number: ecuPn ? decodeAscii(ecuPn) : null,
+          mcu_part_number: mcuPn ? decodeAscii(mcuPn) : null,
+          battery_serial: batSn ? decodeAscii(batSn) : null,
           display_version: fmtVersion(disVer),
           mcu_version: fmtVersion(mcuVer),
           ble_version: fmtVersion(bleVer),
@@ -870,42 +949,49 @@ export class ScooterClient {
     try {
       const { readU16, readI16, readU32 } = this._makeReaders(onEvent);
 
-      const mainPower = await readU16(buildReadMainPower(this.gen), "Main power");
       const battery = await readU16(buildReadBattery(this.gen), "Battery");
       const speed = await readU16(buildReadSpeedLive(this.gen), "Speed");
       const leftMileage = await readU16(buildReadLeftMileage(this.gen), "Remaining range");
-      const speedLimit = await readU16(buildReadSpeedLimit(this.gen), "Speed limit");
-      const ratedSpeed = await readU16(buildReadRatedSpeed(this.gen), "Rated max speed");
+      const speedLimit = await readU16(buildReadSpeedLimit(this.gen), "Speed limit (Gear SR)");
+      const ratedSpeed = await readU16(buildReadRatedSpeed(this.gen), "Max speed cap (Gear SR Max)");
       const mileage = await readU32(buildReadMileage(this.gen), "Odometer");
       const singleMileage = await readU16(buildReadSingleMileage(this.gen), "Trip distance");
       const runningTime = await readU16(buildReadRunningTime(this.gen), "Trip duration");
-      const power = await readI16(buildReadPower(this.gen), "Power draw");
-      const alarm = await readU16(buildReadAlarm(this.gen), "Alarm flags");
-      const timeFull = await readU16(buildReadTimeFull(this.gen), "Time to full");
+      const bodyTemp = await readI16(buildReadBodyTemp(this.gen), "Controller temperature");
+      const gearMode = await readU16(buildReadGearMode(this.gen), "Gear mode");
+      const errorCode = await readU16(buildReadErrorCode(this.gen), "Error code");
+      const warnCode = await readU16(buildReadWarnCode(this.gen), "Warning code");
       const rBool = await readU16(buildReadBool(this.gen), "Status flags");
-      const rBool2 = await readU16(buildReadBool2(this.gen), "Riding mode");
       const voltage = await readU16(buildReadVoltage(this.gen), "BMS voltage");
+      const current = await readI16(buildReadCurrent(this.gen), "BMS current");
       const bmsSoc = await readU16(buildReadBmsSoc(this.gen), "BMS SOC");
       const cycles = await readU16(buildReadCycleCount(this.gen), "BMS cycles");
+      const timeFull = await readU16(buildReadTimeFull(this.gen), "Time to full");
+
+      const voltageV = voltage != null ? voltage * 0.01 : null;
+      const currentA = current != null ? current * 0.01 : null;
+      const powerW = voltageV != null && currentA != null ? Math.round(voltageV * currentA) : null;
 
       return {
-        main_power: mainPower,
         battery,
         speed_kmh: speed != null ? speed * 0.1 : null,
         range_km: leftMileage != null ? leftMileage * 0.1 : null,
         speed_limit_kmh: speedLimit,
-        rated_speed_kmh: ratedSpeed != null ? ratedSpeed * 0.1 : null,
+        rated_speed_kmh: ratedSpeed,
         odometer_km: mileage != null ? mileage * 0.001 : null,
         trip_km: singleMileage != null ? singleMileage * 0.01 : null,
         trip_time_s: runningTime,
-        power_w: power,
-        alarm,
-        time_to_full: timeFull,
+        body_temp_c: bodyTemp != null ? bodyTemp * 0.1 : null,
+        gear_mode: gearMode,
+        error_code: errorCode,
+        warn_code: warnCode,
         r_bool: rBool,
-        r_bool2: rBool2,
-        voltage_v: voltage != null ? voltage * 0.01 : null,
+        voltage_v: voltageV,
+        current_a: currentA,
+        power_w: powerW,
         bms_soc: bmsSoc,
         bms_cycles: cycles,
+        time_to_full: timeFull,
       };
     } finally {
       this.busy = false;

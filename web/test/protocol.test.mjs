@@ -16,7 +16,7 @@ import {
   CMD_PRE_COMM, CMD_SET_PWD, CMD_AUTH, CMD_READ_RESP,
   buildReadDisVersion, buildReadMcuVersion, buildReadBleVersion,
   buildReadEcuVersion, buildReadBms1Version, buildReadBms2Version,
-  buildReadBattery, buildReadSpeedLive, buildReadMileage, buildReadPower,
+  buildReadBattery, buildReadSpeedLive, buildReadMileage, buildReadCurrent,
   buildReadVoltage, buildReadCycleCount,
   REG_MCU_VERSION, REG_BMS1_VERSION, REG_BMS2_VERSION, REG_DIS_VERSION,
   REG_ECU_VERSION, REG_BLE_VERSION,
@@ -65,7 +65,7 @@ function makeDeviceFrame(sourceBoard, cmd, index, data = new Uint8Array(0), sync
 
 // --- nb-protocol.js ---
 
-await test("protocol/version readers target BOARD_DIS (except BLE)", () => {
+await test("protocol/X3 version readers target VCU, TFT, and BLE boards", () => {
   resetBoards();
   const checkTargetReg = (frame, target, reg) => {
     assert.equal(frame[0], 0x5a);
@@ -75,11 +75,11 @@ await test("protocol/version readers target BOARD_DIS (except BLE)", () => {
     assert.equal(frame[6], reg);
   };
   checkTargetReg(buildReadDisVersion("gen2"), DEFAULT_BOARDS.dis, REG_DIS_VERSION);
-  checkTargetReg(buildReadMcuVersion("gen2"), DEFAULT_BOARDS.dis, REG_MCU_VERSION);
-  checkTargetReg(buildReadEcuVersion("gen2"), DEFAULT_BOARDS.dis, REG_ECU_VERSION);
-  checkTargetReg(buildReadBms1Version("gen2"), DEFAULT_BOARDS.dis, REG_BMS1_VERSION);
-  checkTargetReg(buildReadBms2Version("gen2"), DEFAULT_BOARDS.dis, REG_BMS2_VERSION);
   checkTargetReg(buildReadBleVersion("gen2"), DEFAULT_BOARDS.ble, REG_BLE_VERSION);
+  checkTargetReg(buildReadEcuVersion("gen2"), DEFAULT_BOARDS.vcu, REG_ECU_VERSION);
+  checkTargetReg(buildReadMcuVersion("gen2"), DEFAULT_BOARDS.vcu, REG_MCU_VERSION);
+  checkTargetReg(buildReadBms1Version("gen2"), DEFAULT_BOARDS.vcu, REG_BMS1_VERSION);
+  checkTargetReg(buildReadBms2Version("gen2"), DEFAULT_BOARDS.vcu, REG_BMS2_VERSION);
 });
 
 await test("protocol/parseFrame validates full length", () => {
@@ -99,12 +99,12 @@ await test("protocol/setBoards and resetBoards", () => {
   resetBoards();
   assert.deepEqual(getBoards(), DEFAULT_BOARDS);
   setBoards({ dis: 0x23, vcu: 0x16, mcu: 0x02, bms1: 0x07 });
-  assert.equal(buildReadBattery("gen3")[4], 0x23);
+  assert.equal(buildReadBattery("gen3")[4], 0x16);
   assert.equal(buildReadSpeedLive("gen3")[1], 0xb5);
   assert.equal(buildReadVoltage("gen3")[4], 0x07);
   assert.equal(buildReadCycleCount("gen3")[4], 0x07);
   assert.equal(buildReadMileage("gen3")[7], 4);
-  assert.equal(buildReadPower("gen3")[7], 2);
+  assert.equal(buildReadCurrent("gen3")[7], 2);
   resetBoards();
   assert.deepEqual(getBoards(), DEFAULT_BOARDS);
 });
@@ -298,46 +298,66 @@ await test("transport/reassembles fragmented notifications and rejects on close"
   await assert.rejects(pending, /disconnected/i);
 });
 
-await test("ble/full simulated handshake + encrypted read round-trip", async () => {
+await test("ble/full simulated handshake (SET_PWD ctr=2, AUTH ctr=3, survives rc=1 frame) + stored-pwd reconnect (AUTH ctr=2)", async () => {
   resetBoards();
-  const btNameStr = "S1DTEST123456";
+  const btNameStr = "1CGBF2620C0838";
   const btName = asciiBytes(btNameStr);
-  const auth = Uint8Array.from([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
-  const sn = asciiBytes("TESTSN00000001");
+  // Real Session C auth where wire 5AA500B48A5B1FD65B77770002 decrypts with rc=1 to 5A A5 00 BA 3E 43 C4!
+  const auth = hexToBytes("094ced0384b7789c013623714d79038d");
+  const bogusRc1Wire = hexToBytes("5AA500B48A5B1FD65B77770002");
+  const sn = asciiBytes("1CGBF2620C0838");
   const serverCrypto = new NbCrypto(FW_DATA);
   let phase = "pre_comm";
   let password = null;
+  let rxBuf = new Uint8Array(0);
+  const seenCounters = [];
 
   const ch = makeMockCharacteristic({
     writeWithoutResponse: true,
     onWrite: (chunk) => {
-      // Feed chunks into server reassembler (all frames here <= 40 bytes, test sends full frames with fragmentSize=64)
+      // Reassemble 20-byte fragmented writes just like real scooter BLE firmware
+      const merged = new Uint8Array(rxBuf.length + chunk.length);
+      merged.set(rxBuf, 0);
+      merged.set(chunk, rxBuf.length);
+      rxBuf = merged;
+      if (rxBuf.length < 3) return;
+      const total = rxBuf[2] + 13;
+      if (rxBuf.length < total) return;
+      const fullFrame = rxBuf.slice(0, total);
+      rxBuf = rxBuf.slice(total);
+
+      const ctr = (fullFrame[fullFrame.length - 2] << 8) | fullFrame[fullFrame.length - 1];
+      seenCounters.push([phase, ctr]);
+
       if (phase === "pre_comm") {
         serverCrypto.resetSn();
         serverCrypto.setKey(btName, FW_DATA);
-        const [pt, rc] = serverCrypto.decrypt(chunk);
+        const [pt, rc] = serverCrypto.decrypt(fullFrame);
         assert.equal(rc, 0);
         const data = new Uint8Array(30);
         data.set(auth, 0);
         data.set(sn, 16);
-        const resp = makeDeviceFrame(0x04, CMD_PRE_COMM, 0x00, data);
+        const resp = makeDeviceFrame(0x04, CMD_PRE_COMM, 0x01, data);
         ch.emitNotify(serverCrypto.encrypt(resp));
         serverCrypto.setAuthParam(auth);
         serverCrypto.startSn();
         phase = "set_pwd";
       } else if (phase === "set_pwd") {
         serverCrypto.setKey(btName, auth);
-        const [pt, rc] = serverCrypto.decrypt(chunk);
+        const [pt, rc] = serverCrypto.decrypt(fullFrame);
         assert.equal(rc, 0);
-        assert.equal(pt[3], 0x3e); // App->Device: byte 3 is BT_ID
+        assert.equal(pt[3], 0x3e);
         assert.equal(pt[5], CMD_SET_PWD);
         password = pt.subarray(7, 7 + pt[2]).slice(0, 16);
+        // First emit the exact Session C rc=1 frame that used to throw cmd=0x43!
+        ch.emitNotify(bogusRc1Wire);
+        // Then emit the real rc=0 button-press confirmation
         const resp = makeDeviceFrame(0x04, CMD_SET_PWD, 0x01);
         ch.emitNotify(serverCrypto.encrypt(resp));
         phase = "auth";
       } else if (phase === "auth") {
         serverCrypto.setKey(password, auth);
-        const [pt, rc] = serverCrypto.decrypt(chunk);
+        const [pt, rc] = serverCrypto.decrypt(fullFrame);
         assert.equal(rc, 0);
         assert.equal(pt[3], 0x3e);
         assert.equal(pt[5], CMD_AUTH);
@@ -346,28 +366,76 @@ await test("ble/full simulated handshake + encrypted read round-trip", async () 
         phase = "ready";
       } else if (phase === "ready") {
         serverCrypto.setKey(password, auth);
-        const [pt, rc] = serverCrypto.decrypt(chunk);
+        const [pt, rc] = serverCrypto.decrypt(fullFrame);
         assert.equal(rc, 0);
-        const resp = makeDeviceFrame(0x01, CMD_READ_RESP, pt[6], Uint8Array.from([0x23, 0x01]));
+        const resp = makeDeviceFrame(0x16, CMD_READ_RESP, pt[6], Uint8Array.from([0x23, 0x01]));
         ch.emitNotify(serverCrypto.encrypt(resp));
       }
     },
   });
 
-  const transport = new WebBleTransport(ch, ch, { fragmentSize: 64 });
+  // Fragment at 20 bytes to test real 20B+9B SET_PWD and 20B+7B AUTH fragmentation!
+  const transport = new WebBleTransport(ch, ch, { fragmentSize: 20 });
   await transport.start();
   const clientCrypto = new NbCrypto(FW_DATA);
 
   const hs = await handshake(transport, clientCrypto, btNameStr, "gen2");
-  assert.equal(hs.hasStoredPwd, false);
+  assert.equal(hs.hasStoredPwd, true);
   assert.deepEqual(Array.from(hs.sn), Array.from(sn));
+  // Verify protocol counter invariant: PRE_COMM=0, SET_PWD=2, AUTH=3
+  assert.deepEqual(seenCounters, [["pre_comm", 0], ["set_pwd", 2], ["auth", 3]]);
 
   const read = await sendAndRecvFrame(transport, clientCrypto, buildReadMcuVersion("gen2"), 1000);
   assert.equal(read.rc, 0);
   assert.equal(read.frame.cmd, CMD_READ_RESP);
-  assert.equal(read.frame.board_id, 0x01);
+  assert.equal(read.frame.board_id, 0x16);
   assert.equal(fmtVersion(read.frame.data[0] | (read.frame.data[1] << 8)), "1.2.3");
+
+  // Now verify stored-password reconnect skips SET_PWD and sends AUTH with counter=2
+  seenCounters.length = 0;
+  phase = "pre_comm";
+  const origWrite = ch.writeValueWithoutResponse.bind(ch);
+  // Intercept transition from pre_comm directly to auth when storedPassword is used
+  const clientCrypto2 = new NbCrypto(FW_DATA);
+  const ch2 = makeMockCharacteristic({
+    writeWithoutResponse: true,
+    onWrite: (chunk) => {
+      const merged = new Uint8Array(rxBuf.length + chunk.length);
+      merged.set(rxBuf, 0);
+      merged.set(chunk, rxBuf.length);
+      rxBuf = merged;
+      if (rxBuf.length < 3 || rxBuf.length < rxBuf[2] + 13) return;
+      const fullFrame = rxBuf.slice(0, rxBuf[2] + 13);
+      rxBuf = rxBuf.slice(rxBuf[2] + 13);
+      const ctr = (fullFrame[fullFrame.length - 2] << 8) | fullFrame[fullFrame.length - 1];
+      if (ctr === 0) {
+        seenCounters.push(["pre_comm", 0]);
+        const data = new Uint8Array(30);
+        data.set(auth, 0);
+        data.set(sn, 16);
+        serverCrypto.resetSn();
+        serverCrypto.setKey(btName, FW_DATA);
+        ch2.emitNotify(serverCrypto.encrypt(makeDeviceFrame(0x04, CMD_PRE_COMM, 0x01, data)));
+        serverCrypto.setAuthParam(auth);
+        serverCrypto.startSn();
+      } else {
+        seenCounters.push(["auth", ctr]);
+        serverCrypto.setKey(password, auth);
+        const [pt, rc] = serverCrypto.decrypt(fullFrame);
+        assert.equal(rc, 0);
+        assert.equal(pt[5], CMD_AUTH);
+        ch2.emitNotify(serverCrypto.encrypt(makeDeviceFrame(0x04, CMD_AUTH, 0x01)));
+      }
+    },
+  });
+  void origWrite;
+  const transport2 = new WebBleTransport(ch2, ch2, { fragmentSize: 20 });
+  await transport2.start();
+  await handshake(transport2, clientCrypto2, btNameStr, "gen2", { storedPassword: password });
+  assert.deepEqual(seenCounters, [["pre_comm", 0], ["auth", 2]]);
+
   await transport.stop();
+  await transport2.stop();
 });
 
 // --- storage.js ---

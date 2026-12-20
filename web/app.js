@@ -8,13 +8,15 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
-const BUILD_VERSION = "2026.12.20-r9";
+const BUILD_VERSION = "2026.12.20-r10";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
   detectedModel: $("detected-model"),
   boardRoles: $("board-roles"),
+  autoAuth: $("auto-auth"),
   fragmentSize: $("fragment-size"),
+  servicePref: $("service-pref"),
   writeMode: $("write-mode"),
   rememberPassword: $("remember-password"),
   manualPassword: $("manual-password"),
@@ -307,11 +309,13 @@ function renderInfo(info) {
     ["Region / SN prefix", id.region ? `${id.region} (${id.sn_prefix})` : null],
     ["Stock speed spec", id.stock_speed],
     ["Serial number", id.serial_number],
-    ["ECU part number", id.ecu_part_number],
-    ["Display version", id.display_version],
+    ["VCU part number", id.ecu_part_number],
+    ["MCU part number", id.mcu_part_number],
+    ["Battery 1 serial", id.battery_serial],
+    ["Display (TFT) version", id.display_version],
+    ["VCU version", id.ecu_version],
     ["MCU version", id.mcu_version],
     ["BLE version", id.ble_version],
-    ["ECU version", id.ecu_version],
     ["BMS1 version", id.bms1_version],
     ["BMS2 version", id.bms2_version],
   ];
@@ -339,22 +343,24 @@ function decodeMode(rBool2) {
 
 function renderTelemetry(t) {
   const rows = [
-    ["Main power", t.main_power == null ? "?" : `${t.main_power} (503=off, 511=on)`],
     ["Battery", fmtNum(t.battery, "%")],
     ["BMS SOC", fmtNum(t.bms_soc, "%")],
     ["BMS voltage", fmtNum(t.voltage_v, " V", 2)],
+    ["BMS current", fmtNum(t.current_a, " A", 2)],
+    ["Power draw", fmtNum(t.power_w, " W")],
     ["BMS cycles", fmtNum(t.bms_cycles)],
     ["Speed", fmtNum(t.speed_kmh, " km/h", 1)],
-    ["Speed limit", fmtNum(t.speed_limit_kmh, " km/h")],
-    ["Rated max speed", fmtNum(t.rated_speed_kmh, " km/h", 1)],
-    ["Power draw", fmtNum(t.power_w, " W")],
+    ["Speed limit (Gear SR)", fmtNum(t.speed_limit_kmh, " km/h")],
+    ["Max speed cap (Gear SR Max)", fmtNum(t.rated_speed_kmh, " km/h")],
     ["Remaining range", fmtNum(t.range_km, " km", 1)],
     ["Odometer", fmtNum(t.odometer_km, " km", 3)],
     ["Trip distance", fmtNum(t.trip_km, " km", 2)],
     ["Trip duration", fmtNum(t.trip_time_s, " s")],
-    ["Time to full", t.time_to_full == null ? "?" : (t.time_to_full === 65535 ? "N/A" : `${t.time_to_full}`)],
-    ["Riding mode", decodeMode(t.r_bool2)],
-    ["Alarm flags", fmtHex16(t.alarm)],
+    ["Controller temp", fmtNum(t.body_temp_c, " °C", 1)],
+    ["Time to full", t.time_to_full == null ? "?" : (t.time_to_full === 65535 ? "N/A" : `${t.time_to_full} min`)],
+    ["Gear mode", t.gear_mode == null ? "?" : String(t.gear_mode)],
+    ["Error code", t.error_code == null ? "?" : String(t.error_code)],
+    ["Warning code", t.warn_code == null ? "?" : String(t.warn_code)],
     ["Status flags (rBool)", fmtHex16(t.r_bool)],
   ];
   el.telemetryArea.hidden = false;
@@ -376,11 +382,19 @@ function clampFragment() {
 }
 
 function getManualPasswordBytes() {
-  const raw = el.manualPassword.value.trim();
+  let raw = el.manualPassword.value.trim();
   if (!raw) return null;
+  // Support pasting segway://credentials?sn=...&pwd=<32hex> URI
+  if (raw.startsWith("segway://")) {
+    try {
+      const url = new URL(raw);
+      const pwdParam = url.searchParams.get("pwd");
+      if (pwdParam) raw = pwdParam;
+    } catch (_) {}
+  }
   const bytes = hexToBytes(raw);
   if (!bytes || bytes.length !== 16) {
-    throw new Error("Manual password must be exactly 32 hex characters (16 bytes).");
+    throw new Error("Manual password must be 32 hex characters (16 bytes) or a segway://credentials?pwd=... URI.");
   }
   return bytes;
 }
@@ -389,10 +403,12 @@ async function doConnect(acceptAll) {
   clearError();
   hidePrompt();
   setBusy(true);
+  let connectedOk = false;
   try {
     const gen = el.protocol.value;
     const frag = clampFragment();
     client.fragmentSize = frag;
+    client.servicePref = el.servicePref.value;
     client.writeMode = el.writeMode.value;
     savePrefs({ protocol: gen, fragmentSize: frag });
 
@@ -402,15 +418,20 @@ async function doConnect(acceptAll) {
       log(`Picked BLE device: name="${client.device.name || "(none)"}" id="${client.device.id || "?"}"`);
     }
     await client.connect({ gen, boardsMap, onEvent });
+    connectedOk = true;
     const saved = loadSession(client.btName);
     if (saved && saved.passwordHex) {
-      log(`Found saved password for ${client.btName} (will use during Authenticate).`, "info");
+      log(`Found saved password for ${client.btName}.`, "info");
     }
     updateStatus();
   } catch (e) {
     handleError(e, "Connect");
   } finally {
     setBusy(false);
+  }
+
+  if (connectedOk && el.autoAuth.checked) {
+    await doAuthenticate();
   }
 }
 
@@ -519,12 +540,14 @@ function doForgetPassword() {
 
 const initialPrefs = loadPrefs();
 el.protocol.value = initialPrefs.protocol === "gen3" ? "gen3" : "gen2";
-el.fragmentSize.value = String(initialPrefs.fragmentSize || 64);
+el.fragmentSize.value = String(initialPrefs.fragmentSize || 20);
 el.rememberPassword.checked = Boolean(initialPrefs.rememberPassword);
+el.autoAuth.checked = initialPrefs.autoAuth !== false;
 
 el.protocol.addEventListener("change", () => savePrefs({ protocol: el.protocol.value }));
 el.fragmentSize.addEventListener("change", () => savePrefs({ fragmentSize: clampFragment() }));
 el.rememberPassword.addEventListener("change", () => savePrefs({ rememberPassword: el.rememberPassword.checked }));
+el.autoAuth.addEventListener("change", () => savePrefs({ autoAuth: el.autoAuth.checked }));
 
 el.btnConnect.addEventListener("click", () => doConnect(false));
 el.btnConnectAny.addEventListener("click", () => doConnect(true));

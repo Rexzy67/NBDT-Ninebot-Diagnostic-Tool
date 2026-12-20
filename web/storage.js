@@ -3,7 +3,7 @@
 // are keyed by device serial/advertised name).
 
 const SESSIONS_KEY = "nbdt.sessions.v1";
-const PREFS_KEY = "nbdt.prefs.v2";
+const PREFS_KEY = "nbdt.prefs.v3";
 
 function getStore(storage) {
   if (storage) return storage;
@@ -59,8 +59,9 @@ export function bytesToHexLocal(bytes) {
 export function loadPrefs(storage) {
   const defaults = {
     protocol: "gen2",
-    fragmentSize: 64,
-    rememberPassword: false,
+    fragmentSize: 20,
+    rememberPassword: true,
+    autoAuth: true,
   };
   const saved = readJson(PREFS_KEY, {}, storage);
   return { ...defaults, ...(saved && typeof saved === "object" ? saved : {}) };
