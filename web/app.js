@@ -8,7 +8,7 @@ import {
   deleteSession, clearAllSessions, hexToBytes, bytesToHexLocal,
 } from "./storage.js";
 
-const BUILD_VERSION = "2026.12.20-r4";
+const BUILD_VERSION = "2026.12.20-r5";
 const $ = (id) => document.getElementById(id);
 const el = {
   protocol: $("protocol"),
@@ -24,6 +24,7 @@ const el = {
   btnConnectAny: $("btn-connect-any"),
   btnDisconnect: $("btn-disconnect"),
   btnAuth: $("btn-auth"),
+  btnProbe: $("btn-probe"),
   btnForgetPwd: $("btn-forget-pwd"),
   btnInfo: $("btn-info"),
   btnTelemetry: $("btn-telemetry"),
@@ -145,6 +146,7 @@ function updateStatus() {
   el.btnConnectAny.disabled = !supported || c.connected || busy;
   el.btnDisconnect.disabled = !c.connected || busy;
   el.btnAuth.disabled = !c.connected || c.authenticated || busy;
+  el.btnProbe.disabled = !c.connected || c.authenticated || busy;
   el.btnInfo.disabled = !c.connected || !c.authenticated || busy;
   el.btnTelemetry.disabled = !c.connected || !c.authenticated || busy;
 
@@ -258,6 +260,7 @@ function renderSavedSessions() {
 function onEvent(ev) {
   switch (ev.type) {
     case "info": log(ev.msg); break;
+    case "ok": log(ev.msg, "ok"); break;
     case "warn": log(ev.msg, "warn"); break;
     case "error": log(ev.msg, "error"); showError(ev.msg); break;
     case "prompt": showPrompt(ev.msg); log(ev.msg, "prompt"); break;
@@ -443,6 +446,18 @@ async function doAuthenticate() {
   }
 }
 
+async function doProbe() {
+  clearError();
+  setBusy(true);
+  try {
+    await client.probeChannels({ onEvent });
+  } catch (e) {
+    handleError(e, "Probe");
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function doInfo() {
   clearError();
   setBusy(true);
@@ -504,6 +519,7 @@ el.btnConnect.addEventListener("click", () => doConnect(false));
 el.btnConnectAny.addEventListener("click", () => doConnect(true));
 el.btnDisconnect.addEventListener("click", doDisconnect);
 el.btnAuth.addEventListener("click", doAuthenticate);
+el.btnProbe.addEventListener("click", doProbe);
 el.btnForgetPwd.addEventListener("click", doForgetPassword);
 el.btnInfo.addEventListener("click", doInfo);
 el.btnTelemetry.addEventListener("click", doTelemetry);

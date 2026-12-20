@@ -8,7 +8,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>NBDT — Ninebot Diagnostic Tool</title>
-  <link rel="stylesheet" href="style.css?v=20261220r4" />
+  <link rel="stylesheet" href="style.css?v=20261220r5" />
 </head>
 <body>
   <header>
@@ -76,6 +76,7 @@
       <h2>2. Authenticate</h2>
       <div class="row buttons">
         <button id="btn-auth" disabled>Authenticate</button>
+        <button id="btn-probe" class="ghost" disabled title="Test PRE_COMM across all TX/RX characteristics and write modes">Probe channels</button>
         <button id="btn-forget-pwd" class="ghost" disabled title="Remove saved password for the connected scooter">Forget saved password</button>
       </div>
       <label class="checkbox-row">
@@ -134,9 +135,9 @@
   </main>
 
   <footer>
-    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r4</code> · crypto verified against the Python reference</span>
+    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r5</code> · crypto verified against the Python reference</span>
   </footer>
 
-  <script type="module" src="app.js?v=20261220r4"></script>
+  <script type="module" src="app.js?v=20261220r5"></script>
 </body>
 </html>

@@ -144,8 +144,9 @@ export async function findCharacteristics(server, gen, onEvent = () => {}) {
   for (const cand of order) {
     try {
       const svc = await server.getPrimaryService(cand.svc);
+      let allChars = [];
       try {
-        const allChars = await svc.getCharacteristics();
+        allChars = await svc.getCharacteristics();
         for (const ch of allChars) {
           const p = ch.properties || {};
           const flags = ["read", "write", "writeWithoutResponse", "notify", "indicate"]
@@ -156,7 +157,15 @@ export async function findCharacteristics(server, gen, onEvent = () => {}) {
       } catch (_) {}
       const writeChar = await svc.getCharacteristic(cand.write);
       const notifyChar = await svc.getCharacteristic(cand.notify);
-      return { writeChar, notifyChar, label: cand.label };
+      const writeChars = allChars.filter((c) => c.properties && (c.properties.write || c.properties.writeWithoutResponse));
+      const notifyChars = allChars.filter((c) => c.properties && (c.properties.notify || c.properties.indicate));
+      return {
+        writeChar,
+        notifyChar,
+        writeChars: writeChars.length ? writeChars : [writeChar],
+        notifyChars: notifyChars.length ? notifyChars : [notifyChar],
+        label: cand.label,
+      };
     } catch (_) {
       /* service or characteristic not exposed; try the next candidate */
     }
@@ -556,6 +565,8 @@ export class ScooterClient {
     this.boardRoles = null;
     this.detectedModel = null;
     this.boardsMap = null;
+    this.writeChars = [];
+    this.notifyChars = [];
     this.onDisconnected = onDisconnected;
     this._boundDisconnect = () => this._handleDisconnect();
   }
@@ -614,7 +625,10 @@ export class ScooterClient {
       this.server = await this.device.gatt.connect();
       onEvent({ type: "info", msg: "GATT connected, discovering services..." });
 
-      const { writeChar, notifyChar, label: svcLabel } = await findCharacteristics(this.server, this.gen, onEvent);
+      const { writeChar, notifyChar, writeChars, notifyChars, label: svcLabel } =
+        await findCharacteristics(this.server, this.gen, onEvent);
+      this.writeChars = writeChars || [writeChar];
+      this.notifyChars = notifyChars || [notifyChar];
       this.transport = new WebBleTransport(notifyChar, writeChar, {
         fragmentSize: this.fragmentSize,
         writeMode: this.writeMode,
@@ -886,6 +900,110 @@ export class ScooterClient {
     }
   }
 
+  async probeChannels({ onEvent = () => {} } = {}) {
+    this._guardBusy();
+    if (!this.connected) throw new Error("Not connected — connect to a scooter first");
+    this.busy = true;
+    const tempListeners = [];
+    const replies = [];
+    try {
+      const notifyChars = this.notifyChars.length ? this.notifyChars : [this.transport.notifyChar];
+      const writeChars = this.writeChars.length ? this.writeChars : [this.transport.writeChar];
+      onEvent({
+        type: "info",
+        msg: `Probing ${writeChars.length} TX × ${notifyChars.length} RX char(s) for PRE_COMM reply...`,
+      });
+
+      // Listen on every notify characteristic on the service (primary already started)
+      for (const nch of notifyChars) {
+        const shortUuid = String(nch.uuid).slice(0, 8);
+        const isPrimary = this.transport && nch.uuid === this.transport.notifyChar.uuid;
+        const handler = (e) => {
+          const dv = e.target.value;
+          const data = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+          const hex = bytesToHexSpace(data);
+          replies.push({ uuid: nch.uuid, hex, len: data.length });
+          onEvent({ type: "ok", msg: `  REPLY on ${shortUuid} (${data.length}B): ${hex}` });
+          onEvent({ type: "frame", dir: "notify", hex, len: data.length, label: shortUuid });
+        };
+        if (!isPrimary) {
+          try {
+            await nch.startNotifications();
+          } catch (err) {
+            onEvent({ type: "warn", msg: `  Could not subscribe to ${shortUuid}: ${err.message}` });
+            continue;
+          }
+        }
+        nch.addEventListener("characteristicvaluechanged", handler);
+        tempListeners.push({ nch, handler, isPrimary });
+      }
+
+      const btName = asciiBytes(this.btName);
+      const combos = [];
+      for (const gen of ["gen3", "gen2"]) {
+        const ecb = gen === "gen2" ? FW_DATA.subarray(0, 16) : new Uint8Array(16);
+        const crypto = new NbCrypto(ecb);
+        crypto.resetSn();
+        crypto.setKey(btName, gen === "gen2" ? FW_DATA : null);
+        const wire = crypto.encrypt(buildPreComm(gen));
+        combos.push({ gen, wire });
+      }
+
+      for (const wch of writeChars) {
+        const shortW = String(wch.uuid).slice(0, 8);
+        const props = wch.properties || {};
+        const modes = [];
+        if (props.writeWithoutResponse) modes.push("withoutResponse");
+        if (props.write) modes.push("withResponse");
+        if (!modes.length) continue;
+
+        for (const mode of modes) {
+          for (const { gen, wire } of combos) {
+            if (!this.connected) throw new Error("Scooter disconnected during probe");
+            const before = replies.length;
+            onEvent({ type: "info", msg: `  try ${shortW} [${mode}] ${gen}...` });
+            try {
+              if (mode === "withoutResponse") {
+                await wch.writeValueWithoutResponse(wire);
+              } else if (typeof wch.writeValueWithResponse === "function") {
+                await wch.writeValueWithResponse(wire);
+              } else {
+                await wch.writeValue(wire);
+              }
+            } catch (err) {
+              onEvent({ type: "warn", msg: `    write error: ${err.message}` });
+              continue;
+            }
+            await sleep(900);
+            if (replies.length > before) {
+              onEvent({
+                type: "info",
+                msg: `  -> Got reply for ${shortW} [${mode}] ${gen}!`,
+              });
+              return { replies, winner: { writeUuid: wch.uuid, mode, gen } };
+            }
+          }
+        }
+      }
+
+      if (!replies.length) {
+        onEvent({
+          type: "warn",
+          msg: "Probe finished: 0 notifications on any TX/RX combo (gen3 & gen2, both write modes). This strongly suggests the scooter rejects Encryption2 PRE_COMM silently (e.g. V3Auth / newer protocol or different init sequence).",
+        });
+      }
+      return { replies, winner: null };
+    } finally {
+      for (const { nch, handler, isPrimary } of tempListeners) {
+        try { nch.removeEventListener("characteristicvaluechanged", handler); } catch (_) {}
+        if (!isPrimary) {
+          try { await nch.stopNotifications(); } catch (_) {}
+        }
+      }
+      this.busy = false;
+    }
+  }
+
   _reset() {
     this.connected = false;
     this.authenticated = false;
@@ -894,6 +1012,8 @@ export class ScooterClient {
     this.crypto = null;
     this.detectedModel = null;
     this.boardRoles = null;
+    this.writeChars = [];
+    this.notifyChars = [];
   }
 
   _guardBusy() {
