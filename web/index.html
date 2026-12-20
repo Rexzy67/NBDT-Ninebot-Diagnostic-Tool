@@ -8,7 +8,18 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>NBDT — Ninebot Diagnostic Tool</title>
-  <link rel="stylesheet" href="style.css?v=20261220r5" />
+  <link rel="stylesheet" href="style.css?v=20261220r6" />
+  <script type="importmap">
+  {
+    "imports": {
+      "./ble.js": "./ble.js?v=20261220r6",
+      "./boards.js": "./boards.js?v=20261220r6",
+      "./nb-protocol.js": "./nb-protocol.js?v=20261220r6",
+      "./nb-crypto.js": "./nb-crypto.js?v=20261220r6",
+      "./storage.js": "./storage.js?v=20261220r6"
+    }
+  }
+  </script>
 </head>
 <body>
   <header>
@@ -135,9 +146,9 @@
   </main>
 
   <footer>
-    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r5</code> · crypto verified against the Python reference</span>
+    <span class="muted">NBDT · Web Bluetooth build <code>2026.12.20-r6</code> · crypto verified against the Python reference</span>
   </footer>
 
-  <script type="module" src="app.js?v=20261220r5"></script>
+  <script type="module" src="app.js?v=20261220r6"></script>
 </body>
 </html>
