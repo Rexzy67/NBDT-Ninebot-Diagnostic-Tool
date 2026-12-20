@@ -35,14 +35,24 @@ export const GATT_DEVICE_NAME = "00002a00-0000-1000-8000-00805f9b34fb";
 
 const OPTIONAL_SERVICES = [NB_SERVICE, NORDIC_SERVICE, GENERIC_ACCESS];
 
-// Device picker filters — match by advertised name prefix or the Ninebot
-// service. Web Bluetooth cannot passively list devices, so the user picks.
-const DEVICE_FILTERS = [
+// Device picker filters — Web Bluetooth namePrefix matching is case-sensitive,
+// so include X3 SN prefixes, common Ninebot/Segway prefixes, and both service
+// UUIDs. Web Bluetooth cannot passively list devices, so the user picks.
+export const DEVICE_FILTERS = [
+  { namePrefix: "1CG" },      // Max G3 SN prefix
+  { namePrefix: "1K1" },      // ZT3 Pro SN prefix
+  { namePrefix: "1EF" },      // F3 / F3 Pro SN prefix
   { namePrefix: "S1D" },
-  { namePrefix: "NB-" },
+  { namePrefix: "NB" },
   { namePrefix: "NINEBOT" },
+  { namePrefix: "Ninebot" },
   { namePrefix: "SEGWAY" },
+  { namePrefix: "Segway" },
+  { namePrefix: "G3" },
+  { namePrefix: "ZT3" },
+  { namePrefix: "F3" },
   { services: [NB_SERVICE] },
+  { services: [NORDIC_SERVICE] },
 ];
 
 // ---------------------------------------------------------------------------

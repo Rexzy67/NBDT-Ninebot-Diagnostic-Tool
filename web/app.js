@@ -43,6 +43,7 @@ const el = {
 
 let boardsMap = {};
 let frameCounter = 0;
+let uiBusy = false;
 
 const client = new ScooterClient({
   onDisconnected: () => {
@@ -137,19 +138,22 @@ function updateStatus() {
   el.authStatus.style.color = c.authenticated ? "var(--ok)" : "";
 
   const supported = webBluetoothSupported() && window.isSecureContext;
-  el.btnConnect.disabled = !supported || c.connected || c.busy;
-  el.btnConnectAny.disabled = !supported || c.connected || c.busy;
-  el.btnDisconnect.disabled = !c.connected || c.busy;
-  el.btnAuth.disabled = !c.connected || c.authenticated || c.busy;
-  el.btnInfo.disabled = !c.connected || !c.authenticated || c.busy;
-  el.btnTelemetry.disabled = !c.connected || !c.authenticated || c.busy;
+  const busy = uiBusy || c.busy;
+  el.btnConnect.disabled = !supported || c.connected || busy;
+  el.btnConnectAny.disabled = !supported || c.connected || busy;
+  el.btnDisconnect.disabled = !c.connected || busy;
+  el.btnAuth.disabled = !c.connected || c.authenticated || busy;
+  el.btnInfo.disabled = !c.connected || !c.authenticated || busy;
+  el.btnTelemetry.disabled = !c.connected || !c.authenticated || busy;
 
   const saved = c.btName ? loadSession(c.btName) : null;
-  el.btnForgetPwd.disabled = !saved || !saved.passwordHex || c.busy;
+  el.btnForgetPwd.disabled = !saved || !saved.passwordHex || busy;
 }
 
 function setBusy(busy) {
-  client.busy = busy;
+  // Track UI busy separately from ScooterClient.busy — mutating client.busy
+  // directly trips client._guardBusy() inside connect/authenticate/read*.
+  uiBusy = Boolean(busy);
   updateStatus();
 }
 
