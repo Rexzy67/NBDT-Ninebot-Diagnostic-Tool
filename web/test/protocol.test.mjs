@@ -28,6 +28,7 @@ import {
 import {
   DEVICE_FILTERS, NINEBOT_MFR_IDS, ScooterClient,
   WebBleTransport, handshake, sendAndRecvFrame, asciiBytes,
+  readWireCounter, classifyRxFrame,
 } from "../ble.js";
 import {
   hexToBytes, bytesToHexLocal, loadPrefs, savePrefs,
@@ -436,6 +437,55 @@ await test("ble/full simulated handshake (SET_PWD ctr=2, AUTH ctr=3, survives rc
 
   await transport.stop();
   await transport2.stop();
+});
+
+await test("ble/classifyRxFrame identifies echoed, stale, unexpected, and MAC-mismatched frames", () => {
+  const txWire = hexToBytes("5AA5009345AB7D000062FF0000");
+  const txPlain = hexToBytes("5AA5003E045B00");
+
+  assert.equal(readWireCounter(txWire), 0);
+  assert.equal(readWireCounter(hexToBytes("5AA500B48A5B1FD65B77770002")), 2);
+  assert.equal(readWireCounter(hexToBytes("5AA5")), null);
+
+  assert.equal(
+    classifyRxFrame(txWire, txPlain, 1, { lastTxWire: txWire, lastTxPlain: txPlain }).kind,
+    "echoed-wire"
+  );
+  assert.equal(
+    classifyRxFrame(hexToBytes("5AA50011223344000000000000"), txPlain, 1, { lastTxPlain: txPlain }).kind,
+    "echoed-plain"
+  );
+  assert.equal(
+    classifyRxFrame(hexToBytes("5AA50011223344000000000000"), hexToBytes("5AA500043E5B00"), 1).kind,
+    "mac-mismatch-non-sn"
+  );
+  const snMac = classifyRxFrame(
+    hexToBytes("5AA500B48A5B1FD65B77770002"),
+    hexToBytes("5AA500BA3E43C4"),
+    1,
+    { expectedCmd: CMD_SET_PWD, expectedBoard: 0x04, hasStoredPwd: true }
+  );
+  assert.equal(snMac.kind, "mac-mismatch-sn");
+  assert.equal(snMac.rxCtr, 2);
+  assert.match(snMac.note, /paired password/i);
+
+  const stale = classifyRxFrame(
+    hexToBytes("5AA50011223344556677880002"),
+    makeDeviceFrame(0x04, CMD_PRE_COMM, 0x01),
+    0,
+    { expectedCmd: CMD_SET_PWD, expectedBoard: 0x04 }
+  );
+  assert.equal(stale.kind, "unexpected-cmd");
+
+  const ok = classifyRxFrame(
+    hexToBytes("5AA5007312A1414DC190400002"),
+    makeDeviceFrame(0x04, CMD_SET_PWD, 0x01),
+    0,
+    { expectedCmd: CMD_SET_PWD, expectedBoard: 0x04 }
+  );
+  assert.equal(ok.kind, "ok");
+  assert.equal(ok.rxCtr, 2);
+  assert.equal(ok.parsed?.index, 1);
 });
 
 // --- storage.js ---

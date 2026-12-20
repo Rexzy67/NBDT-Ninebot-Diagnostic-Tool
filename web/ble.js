@@ -7,7 +7,7 @@
 import { NbCrypto, FW_DATA, generatePassword, bytesToHex } from "./nb-crypto.js";
 import {
   normGen, parseFrame, buildPreComm, buildSetPwd, buildAuth,
-  CMD_PRE_COMM, CMD_SET_PWD, CMD_AUTH, CMD_READ_RESP,
+  CMD_PRE_COMM, CMD_SET_PWD, CMD_AUTH, CMD_READ_RESP, BOARD_BLE,
   buildReadSn, buildReadEcuPn, buildReadMcuPn, buildReadBatterySn,
   buildReadDisVersion, buildReadMcuVersion, buildReadBleVersion,
   buildReadEcuVersion, buildReadBms1Version, buildReadBms2Version,
@@ -85,9 +85,80 @@ export function decodeAscii(bytes) {
 }
 
 function eq(a, b) {
-  if (a.length !== b.length) return false;
+  if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+export function readWireCounter(wire) {
+  if (!wire || wire.length < 6) return null;
+  return (wire[wire.length - 2] << 8) | wire[wire.length - 1];
+}
+
+export function classifyRxFrame(
+  wire,
+  plain,
+  rc,
+  {
+    lastTxWire = null,
+    lastTxPlain = null,
+    expectedCmd = null,
+    expectedBoard = null,
+    hasStoredPwd = false,
+  } = {}
+) {
+  const rxCtr = readWireCounter(wire);
+  const wireLen = wire && wire.length >= 3 ? wire[2] : null;
+
+  if (lastTxWire && eq(wire, lastTxWire)) {
+    return { kind: "echoed-wire", rxCtr, parsed: null, note: "device echoed raw encrypted TX frame unchanged" };
+  }
+  if (lastTxPlain && eq(plain, lastTxPlain)) {
+    return { kind: "echoed-plain", rxCtr, parsed: null, note: "device echoed plaintext TX frame unchanged" };
+  }
+  if (rc !== 0) {
+    if (rxCtr === 0) {
+      return {
+        kind: "mac-mismatch-non-sn",
+        rxCtr,
+        parsed: null,
+        note: `non-SN checksum mismatch (len=${wireLen}, ctr=0)`,
+      };
+    }
+    const hint = hasStoredPwd ? " (key mismatch — scooter has an existing paired password)" : " (wrong key or nonce)";
+    return {
+      kind: "mac-mismatch-sn",
+      rxCtr,
+      parsed: null,
+      note: `SN-mode CBC-MAC mismatch (len=${wireLen}, rxCtr=${rxCtr})${hint}`,
+    };
+  }
+  const parsed = parseFrame(plain);
+  if (!parsed) {
+    return { kind: "parse-error", rxCtr, parsed: null, note: `decrypted frame invalid (${plain ? plain.length : 0}B)` };
+  }
+  if (expectedCmd != null && parsed.cmd !== expectedCmd) {
+    return {
+      kind: "unexpected-cmd",
+      rxCtr,
+      parsed,
+      note: `stale/unexpected cmd=0x${parsed.cmd.toString(16)} (expected 0x${expectedCmd.toString(16)}), board=0x${parsed.board_id.toString(16)}, idx=${parsed.index}`,
+    };
+  }
+  if (expectedBoard != null && parsed.board_id !== expectedBoard) {
+    return {
+      kind: "unexpected-board",
+      rxCtr,
+      parsed,
+      note: `unexpected board=0x${parsed.board_id.toString(16)} (expected 0x${expectedBoard.toString(16)}), cmd=0x${parsed.cmd.toString(16)}, idx=${parsed.index}`,
+    };
+  }
+  return {
+    kind: "ok",
+    rxCtr,
+    parsed,
+    note: `cmd=0x${parsed.cmd.toString(16)} board=0x${parsed.board_id.toString(16)} idx=${parsed.index} len=${parsed.length} rxCtr=${rxCtr}`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -467,9 +538,18 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
   // ── Phase 2: SET_PWD ──
   let password = storedPassword && storedPassword.length >= 16 ? storedPassword.subarray(0, 16) : null;
   if (password) {
-    onEvent({ type: "info", msg: "Using stored/provided password (skipping SET_PWD; AUTH will use counter=2)." });
+    onEvent({
+      type: "info",
+      msg: `Using stored/provided password (has_stored_pwd=${hasStoredPwd}; skipping SET_PWD, AUTH will use ctr=2).`,
+    });
   } else {
     onEvent({ type: "info", msg: "Phase 2: SET_PWD" });
+    if (hasStoredPwd) {
+      onEvent({
+        type: "info",
+        msg: "  Scooter already has a bound password (has_stored_pwd=true). SET_PWD requires physical button confirmation to overwrite it, or paste {SN}_decrypt to skip SET_PWD.",
+      });
+    }
     // Show the button-press banner IMMEDIATELY (0ms delay) — the Max G3 only
     // keeps its pairing confirmation window open for ~8 seconds!
     onEvent({
@@ -481,11 +561,9 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
     password = generatePassword(auth); // 16-byte session password
     const pwdFrame = buildSetPwd(password, g);
 
-    // Send SET_PWD (ctr=2) and re-send the exact SAME encrypted frame every 2s
-    // (WITHOUT incrementing crypto.counter). That way:
-    //  • If a BLE writeWithoutResponse packet is dropped, the next retry lands.
-    //  • When the scooter replies rc=0 index=1 to ctr=2, AUTH is guaranteed to
-    //    go out immediately at ctr=3 (not ctr=6).
+    // Send SET_PWD (ctr=2). Only retry every 4s if the scooter hasn't yet
+    // answered with index=0 (waiting for button press), keeping ctr=2 on the
+    // cached ciphertext so AUTH immediately follows at ctr=3.
     const pwdEnc = crypto.encrypt(pwdFrame); // counter is now 2
     onEvent({
       type: "info",
@@ -496,15 +574,17 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
 
     const setPwdStart = Date.now();
     const deadline = setPwdStart + 60000;
+    const retryIntervalMs = 4000;
     let lastSendTime = setPwdStart;
     let accepted = false;
+    let waitingForButton = false;
     let retryNum = 0;
 
     while (Date.now() < deadline) {
       if (transport._closed) {
         throw transport._closeReason || new Error("SET_PWD aborted: scooter disconnected");
       }
-      const rem = Math.min(2000, deadline - Date.now());
+      const rem = Math.min(retryIntervalMs, deadline - Date.now());
       if (rem <= 0) break;
 
       let e2;
@@ -512,7 +592,7 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
         e2 = await transport.recv(rem);
       } catch (err) {
         if (transport._closed) throw err;
-        if (Date.now() - lastSendTime >= 2000 && Date.now() < deadline) {
+        if (!waitingForButton && Date.now() - lastSendTime >= retryIntervalMs && Date.now() < deadline) {
           retryNum += 1;
           lastSendTime = Date.now();
           const elapsed = ((Date.now() - setPwdStart) / 1000).toFixed(1);
@@ -525,6 +605,13 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
 
       const elapsed = ((Date.now() - setPwdStart) / 1000).toFixed(1);
       const [p2, rc2] = crypto.decrypt(e2);
+      const cls2 = classifyRxFrame(e2, p2, rc2, {
+        lastTxWire: pwdEnc,
+        lastTxPlain: pwdFrame,
+        expectedCmd: CMD_SET_PWD,
+        expectedBoard: BOARD_BLE,
+        hasStoredPwd,
+      });
       onEvent({
         type: "frame",
         dir: "rx",
@@ -534,37 +621,41 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
         label: "SET_PWD",
       });
       onEvent({
-        type: rc2 === 0 ? "info" : "warn",
-        msg: `  RX SET_PWD (+${elapsed}s, ${e2.length}B, rc=${rc2}): ${bytesToHexSpace(p2)}`,
+        type: cls2.kind === "ok" ? "info" : "warn",
+        msg: `  RX SET_PWD (+${elapsed}s, ${e2.length}B, rc=${rc2}, ${cls2.kind}): ${cls2.note}`,
       });
 
+      if (cls2.kind === "echoed-wire" || cls2.kind === "echoed-plain") {
+        onEvent({ type: "warn", msg: "  Ignored echoed SET_PWD frame." });
+        continue;
+      }
       if (rc2 !== 0) {
         onEvent({
           type: "warn",
-          msg: `  Ignored MAC mismatch (+${elapsed}s, rc=${rc2}, wire: ${bytesToHexSpace(e2)}).`,
+          msg: `  Ignored MAC mismatch (+${elapsed}s, rxCtr=${cls2.rxCtr}, wire: ${bytesToHexSpace(e2)}).`,
         });
         continue;
       }
 
-      const resp2 = parseFrame(p2);
+      const resp2 = cls2.parsed;
       if (!resp2) {
-        onEvent({ type: "warn", msg: `  Could not parse SET_PWD frame (+${elapsed}s).` });
         continue;
       }
-      onEvent({
-        type: "info",
-        msg: `  Parsed SET_PWD: board=0x${resp2.board_id.toString(16)} cmd=0x${resp2.cmd.toString(16)} index=${resp2.index} len=${resp2.length}`,
-      });
       if (resp2.cmd !== CMD_SET_PWD) {
-        onEvent({ type: "warn", msg: "  Ignored non-SET_PWD frame during pairing wait." });
+        onEvent({ type: "warn", msg: `  Ignored stale/non-SET_PWD frame (cmd=0x${resp2.cmd.toString(16)}).` });
         continue;
       }
       if (resp2.index === 0) {
-        onEvent({ type: "info", msg: "  Scooter waiting for power button confirmation (index=0)..." });
+        waitingForButton = true;
+        onEvent({ type: "info", msg: "  Scooter waiting for power button confirmation (index=0; retries paused)." });
         continue;
       }
       if (resp2.index === 1) {
         accepted = true;
+        onEvent({
+          type: "info",
+          msg: `  SET_PWD confirmed (txCtr=${crypto.counter}, rxCtr=${cls2.rxCtr}).`,
+        });
         break;
       }
       throw new Error(`SET_PWD rejected by scooter (index=${resp2.index})`);
@@ -623,9 +714,16 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
         }
         const [p3, rc3] = crypto.decrypt(e3);
         lastRc = rc3;
+        const cls3 = classifyRxFrame(e3, p3, rc3, {
+          lastTxWire: authEnc,
+          lastTxPlain: authFrame,
+          expectedCmd: CMD_AUTH,
+          expectedBoard: BOARD_BLE,
+          hasStoredPwd,
+        });
         onEvent({
-          type: rc3 === 0 ? "info" : "warn",
-          msg: `  RX AUTH [${label}] (${e3.length}B, rc=${rc3}): ${bytesToHexSpace(p3)}`,
+          type: cls3.kind === "ok" ? "info" : "warn",
+          msg: `  RX AUTH [${label}] (${e3.length}B, rc=${rc3}, ${cls3.kind}): ${cls3.note}`,
         });
         onEvent({
           type: "frame",
@@ -636,12 +734,12 @@ export async function handshake(transport, crypto, btNameStr, gen = "gen2",
           label: `AUTH (${label})`,
         });
         if (rc3 !== 0) {
-          onEvent({ type: "warn", msg: `  AUTH: discarding frame with MAC mismatch (rc=${rc3})` });
+          onEvent({ type: "warn", msg: `  AUTH: discarding frame with MAC mismatch (rxCtr=${cls3.rxCtr})` });
           continue;
         }
-        const parsed = parseFrame(p3);
+        const parsed = cls3.parsed;
         if (!parsed || parsed.cmd !== CMD_AUTH) {
-          onEvent({ type: "warn", msg: "  AUTH: discarding non-AUTH frame" });
+          onEvent({ type: "warn", msg: `  AUTH: discarding non-AUTH frame (${cls3.kind})` });
           continue;
         }
         resp3 = parsed;
