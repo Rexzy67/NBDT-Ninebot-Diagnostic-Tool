@@ -1,34 +1,65 @@
-//! Platform-agnostic Ninebot Encryption2 handshake engine, frame classifier,
-//! and X3 diagnostic/telemetry reader.
+//! Ground-up rewrite of the Ninebot Encryption2 authentication state machine,
+//! frame classifier, and X3 diagnostic/telemetry reader.
 //!
-//! Because this module talks exclusively through the [`Transport`] trait, the exact
-//! same async state machine runs in WebAssembly (Web Bluetooth) and in native
-//! `cargo test` simulations.
+//! Design goals for this rewrite:
+//! 1. **Clean `PRE_COMM` negotiation**: drain stale RX before every attempt,
+//!    wait patiently so an in-flight challenge is never silently invalidated,
+//!    and iterate distinct `(bt_name, gen)` candidates (GATT 0x2A00 name vs.
+//!    advertised name, Gen2 first with optional Gen3 fallback on echo/failure).
+//! 2. **Deterministic `SET_PWD` pairing**: keep one generated password for the
+//!    entire phase, wait a short settle beat after `PRE_COMM`, pause retries
+//!    immediately on `index=0`, cap active retries, strictly require `rc == 0`,
+//!    and track both `tx_max` and `set_pwd_rx_ctr`.
+//! 3. **Dual-counter `AUTH` schedule**: try `(password, auth)` at BOTH
+//!    `set_pwd_rx_ctr + 1` AND `tx_max + 1` (plus one retry) before ever
+//!    falling back to legacy `(bt_name, auth)` strictly past `tx_max`. This
+//!    eliminates the counter-desync trap where lowering the counter caused
+//!    `password+auth` probes to fail replay checks while `name+auth` sent the
+//!    first fresh counter.
+//! 4. **Zero secret leaks & read-only diagnostics**: never log plaintext auth
+//!    challenges or passwords; on `rc != 0` frames, optionally probe alternate
+//!    keys strictly for log diagnosis without ever accepting unverified frames.
 
 use std::future::Future;
 
 use crate::boards::{match_model_by_sn, BoardRoles};
-use crate::crypto::{bytes_to_hex_space, generate_password, NbCrypto};
+use crate::crypto::{bytes_to_hex_space, generate_password, NbCrypto, FW_DATA};
 use crate::model::{
-    DashboardData, FirmwareVersions, HandshakeEvent, LogLevel, ScooterIdentification, Telemetry,
+    DashboardData, ExtendedHardware, FirmwareVersions, HandshakeEvent, LogLevel,
+    ScooterIdentification, Telemetry,
 };
 use crate::protocol::{
     self, build_auth, build_pre_comm, build_set_pwd, decode_ascii, parse_frame, parse_i16_le,
     parse_u16_le, parse_u32_le, ParsedFrame, ProtocolGen, CMD_AUTH, CMD_PRE_COMM, CMD_READ_RESP,
-    CMD_SET_PWD,
+    CMD_SET_PWD, SYNC1, SYNC2_GEN2, SYNC2_GEN3,
 };
 
-/// Result error type for handshake/protocol operations.
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandshakeError {
     Disconnected(String),
     Timeout(String),
-    EchoedPreComm,
-    SetPwdRejected { index: u8 },
-    SetPwdTimeout,
-    AuthFailed { used_stored_password: bool, mac_mismatch: bool, detail: String },
-    AuthRejected { used_stored_password: bool, index: u8 },
+    EchoedPreComm {
+        tried_names: Vec<String>,
+        tried_gen3: bool,
+    },
     InvalidPreComm(String),
+    SetPwdRejected {
+        index: u8,
+    },
+    SetPwdTimeout,
+    AuthFailed {
+        used_stored_password: bool,
+        mac_mismatch: bool,
+        detail: String,
+    },
+    AuthRejected {
+        used_stored_password: bool,
+        index: u8,
+    },
     Transport(String),
 }
 
@@ -37,41 +68,61 @@ impl std::fmt::Display for HandshakeError {
         match self {
             Self::Disconnected(m) => write!(f, "Scooter disconnected: {m}"),
             Self::Timeout(m) => write!(f, "Timed out: {m}"),
-            Self::EchoedPreComm => write!(
-                f,
-                "Scooter echoed the handshake request unchanged — disconnect, wait 3 seconds, and try again."
-            ),
+            Self::EchoedPreComm { tried_names, tried_gen3 } => {
+                let names = tried_names.join(", ");
+                if *tried_gen3 {
+                    write!(
+                        f,
+                        "Scooter rejected PRE_COMM (echoed unchanged for [{names}] in Gen2 and Gen3). Disconnect, wait 3 seconds, and verify the scooter is awake and uses Encryption2 (not V3Auth)."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Scooter rejected PRE_COMM (echoed unchanged for [{names}]). Disconnect, wait 3 seconds, and try again."
+                    )
+                }
+            }
+            Self::InvalidPreComm(m) => {
+                write!(f, "Could not complete initial PRE_COMM handshake: {m}")
+            }
             Self::SetPwdRejected { index } => write!(
                 f,
-                "Scooter rejected pairing (code {index}). Make sure the display is awake and try again."
+                "Scooter rejected pairing (code {index}). Keep the display awake and try again."
             ),
             Self::SetPwdTimeout => write!(
                 f,
-                "Pairing confirmation timed out. Tap Connect and press the power button once when prompted."
+                "Pairing confirmation timed out. Reconnect and tap the power button once when prompted."
             ),
-            Self::AuthFailed { used_stored_password: true, .. } => write!(
-                f,
-                "Saved pairing key was rejected by the scooter."
-            ),
-            Self::AuthFailed { mac_mismatch: true, .. } => write!(
-                f,
-                "Authentication failed (encryption tag mismatch)."
-            ),
+            Self::AuthFailed { used_stored_password: true, .. } => {
+                write!(f, "Saved pairing key was rejected by the scooter.")
+            }
+            Self::AuthFailed { mac_mismatch: true, .. } => {
+                write!(f, "Authentication failed (CBC-MAC mismatch on scooter reply).")
+            }
             Self::AuthFailed { detail, .. } => write!(f, "Authentication failed: {detail}"),
-            Self::AuthRejected { index, .. } => write!(
-                f,
-                "Scooter rejected authentication (code {index})."
-            ),
-            Self::InvalidPreComm(m) => write!(f, "Unexpected response during initial handshake: {m}"),
+            Self::AuthRejected { index, .. } => {
+                write!(f, "Scooter rejected authentication (code {index}).")
+            }
             Self::Transport(m) => write!(f, "{m}"),
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// Transport trait
+// ---------------------------------------------------------------------------
+
 /// Abstract BLE frame transport (implemented by Web Bluetooth in `ble.rs` and mocks in tests).
 pub trait Transport {
     fn send(&mut self, data: &[u8]) -> impl Future<Output = Result<(), HandshakeError>>;
     fn recv(&mut self, timeout_ms: u32) -> impl Future<Output = Result<Vec<u8>, HandshakeError>>;
+    /// Discard any buffered or queued stale notifications before starting a fresh exchange.
+    fn drain_rx(&mut self) {}
+    /// Generate a 16-byte pairing key (browser uses `crypto.getRandomValues`,
+    /// matching `g3-connect`; mocks default to deterministic `generate_password`).
+    fn random_password(&self, auth: &[u8; 16]) -> [u8; 16] {
+        generate_password(auth, self.now_ms())
+    }
     fn is_closed(&self) -> bool;
     fn now_ms(&self) -> i64;
     fn sleep_ms(&mut self, ms: u32) -> impl Future<Output = ()>;
@@ -218,38 +269,114 @@ pub fn classify_rx_frame(
     }
 }
 
+/// Read-only diagnostic helper: checks whether an `rc != 0` frame decrypts cleanly
+/// under an alternate key pair (or off-by-one counter). Strictly for logging —
+/// never used to accept frames.
+fn probe_alt_key_label(
+    wire: &[u8],
+    ecb_input: [u8; 16],
+    auth: &[u8; 16],
+    bt_name: &[u8],
+    sn: &[u8],
+    password: Option<&[u8; 16]>,
+) -> Option<String> {
+    let mut candidates: Vec<(&'static str, &[u8], Option<&[u8]>)> = vec![
+        ("name+FW_DATA", bt_name, Some(&FW_DATA)),
+        ("name+null", bt_name, None),
+        ("name+auth", bt_name, Some(auth)),
+        ("sn+auth", sn, Some(auth)),
+    ];
+    if let Some(pw) = password {
+        candidates.push(("password+auth", pw, Some(auth)));
+        candidates.push(("password+FW_DATA", pw, Some(&FW_DATA)));
+        candidates.push(("password+null", pw, None));
+    }
+
+    let mut probe = NbCrypto::new(ecb_input);
+    probe.set_auth_param(auth);
+    for (label, k1, k2) in &candidates {
+        probe.set_key(Some(*k1), *k2);
+        let (pt, rc) = probe.decrypt(wire);
+        if rc == 0 && parse_frame(&pt).is_some() {
+            return Some(format!("{label} -> {}", bytes_to_hex_space(&pt)));
+        }
+    }
+
+    // Check off-by-one counters on wire tail for SN-mode frames
+    if wire.len() >= 9 {
+        let rx_ctr = u16::from_be_bytes([wire[wire.len() - 2], wire[wire.len() - 1]]);
+        if rx_ctr > 0 {
+            let ctr_variants = [rx_ctr.saturating_sub(1), rx_ctr.saturating_add(1)];
+            let mut key_checks: Vec<(&'static str, &[u8])> = vec![("name+auth", bt_name)];
+            if let Some(pw) = password {
+                key_checks.push(("password+auth", pw));
+            }
+            for alt_ctr in ctr_variants {
+                if alt_ctr == 0 || alt_ctr == rx_ctr {
+                    continue;
+                }
+                let mut tweaked = wire.to_vec();
+                let n = tweaked.len();
+                tweaked[n - 2] = (alt_ctr >> 8) as u8;
+                tweaked[n - 1] = (alt_ctr & 0xff) as u8;
+                for (label, k1) in &key_checks {
+                    probe.set_key(Some(*k1), Some(auth));
+                    let (pt, rc) = probe.decrypt(&tweaked);
+                    if rc == 0 && parse_frame(&pt).is_some() {
+                        return Some(format!(
+                            "{label} [altCtr={alt_ctr}] -> {}",
+                            bytes_to_hex_space(&pt)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
-// 3-phase Encryption2 handshake
+// Configuration, result, and internal state tracker
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct HandshakeConfig {
     pub gen: ProtocolGen,
     pub ble_board: u8,
+    pub allow_gen3_fallback: bool,
     pub pre_comm_retries: usize,
     pub pre_comm_timeout_ms: u32,
+    pub pre_set_pwd_settle_ms: u32,
     pub set_pwd_deadline_ms: i64,
     pub set_pwd_retry_ms: u32,
+    pub set_pwd_max_retries: usize,
+    pub pre_auth_settle_ms: u32,
     pub auth_timeout_ms: u32,
 }
 
 impl Default for HandshakeConfig {
     fn default() -> Self {
-        // Retry timings aligned with upstream docs/authentication.md and handshake.dart.
+        // Timings and retry cadence aligned with g3-connect (verified on MAX G3 / F3).
         Self {
             gen: ProtocolGen::Gen2,
             ble_board: BoardRoles::default().ble,
-            pre_comm_retries: 10,
-            pre_comm_timeout_ms: 2000,
+            allow_gen3_fallback: true,
+            pre_comm_retries: 3,
+            pre_comm_timeout_ms: 3000,
+            pre_set_pwd_settle_ms: 0,
             set_pwd_deadline_ms: 60_000,
-            set_pwd_retry_ms: 2000,
-            auth_timeout_ms: 2500,
+            set_pwd_retry_ms: 500,
+            set_pwd_max_retries: 120,
+            pre_auth_settle_ms: 0,
+            auth_timeout_ms: 2000,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct HandshakeResult {
+    pub bt_name: String,
+    pub gen: ProtocolGen,
     pub password: [u8; 16],
     pub auth: [u8; 16],
     pub sn: [u8; 14],
@@ -258,6 +385,127 @@ pub struct HandshakeResult {
     pub used_stored_password: bool,
 }
 
+struct PreCommCandidate {
+    name: String,
+    gen: ProtocolGen,
+    max_attempts: usize,
+}
+
+struct PreCommOutcome {
+    bt_name: String,
+    gen: ProtocolGen,
+    auth: [u8; 16],
+    sn: [u8; 14],
+    sn_str: String,
+    has_stored_pwd: bool,
+}
+
+struct SetPwdOutcome {
+    password: [u8; 16],
+    rx_ctr: Option<u32>,
+}
+
+/// Tracks every SN-mode counter sent and received so AUTH can reconcile both
+/// scooter behaviors (`rxCtr + 1` vs `txMax + 1`) cleanly.
+struct CounterTracker {
+    tx_max: u32,
+    set_pwd_rx_ctr: Option<u32>,
+}
+
+impl CounterTracker {
+    fn new() -> Self {
+        Self {
+            tx_max: 1,
+            set_pwd_rx_ctr: None,
+        }
+    }
+
+    fn record_tx(&mut self, ctr: u32) {
+        if ctr > self.tx_max {
+            self.tx_max = ctr;
+        }
+    }
+
+    fn record_set_pwd_rx(&mut self, rx_ctr: Option<u16>) {
+        if let Some(c) = rx_ctr {
+            let v = u32::from(c);
+            if v > 0 {
+                self.set_pwd_rx_ctr = Some(v);
+            }
+        }
+    }
+}
+
+fn gen_label(gen: ProtocolGen) -> &'static str {
+    match gen {
+        ProtocolGen::Gen2 => "gen2(0x5AA5)",
+        ProtocolGen::Gen3 => "gen3(0x5AB5)",
+    }
+}
+
+fn build_pre_comm_candidates(
+    bt_names: &[String],
+    primary_gen: ProtocolGen,
+    retries: usize,
+    allow_gen3_fallback: bool,
+) -> Vec<PreCommCandidate> {
+    let mut unique_names: Vec<String> = Vec::new();
+    for raw in bt_names {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !unique_names.iter().any(|n| n == trimmed) {
+            unique_names.push(trimmed.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    for (i, name) in unique_names.iter().enumerate() {
+        out.push(PreCommCandidate {
+            name: name.clone(),
+            gen: primary_gen,
+            max_attempts: if i == 0 { retries.max(1) } else { 2 },
+        });
+    }
+
+    if allow_gen3_fallback && primary_gen == ProtocolGen::Gen2 {
+        for name in &unique_names {
+            out.push(PreCommCandidate {
+                name: name.clone(),
+                gen: ProtocolGen::Gen3,
+                max_attempts: 1,
+            });
+        }
+    }
+    out
+}
+
+fn all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn redact_pre_comm_rx(plain: &[u8], rc: u8) -> String {
+    if plain.len() >= 23 && rc == 0 {
+        format!(
+            "{} <auth 16B redacted> {}",
+            bytes_to_hex_space(&plain[..7]),
+            bytes_to_hex_space(&plain[23..])
+        )
+    } else {
+        bytes_to_hex_space(plain)
+    }
+}
+
+fn redact_set_pwd_tx(plain: &[u8]) -> String {
+    format!(
+        "{} <password 16B redacted>",
+        bytes_to_hex_space(&plain[..plain.len().min(7)])
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Public handshake entrypoints
+// ---------------------------------------------------------------------------
+
+/// Convenience wrapper for single-name callers (tests and legacy integrations).
 pub async fn handshake<T, F>(
     transport: &mut T,
     crypto: &mut NbCrypto,
@@ -270,163 +518,65 @@ where
     T: Transport,
     F: FnMut(HandshakeEvent),
 {
-    let bt_name = bt_name_str.as_bytes();
-    let gen = cfg.gen;
-    let ble = cfg.ble_board;
+    let names = [bt_name_str.to_string()];
+    handshake_with_candidates(transport, crypto, &names, stored_password, cfg, on_event).await
+}
 
-    // ── Phase 1: PRE_COMM ──
-    on_event(HandshakeEvent::Log {
-        level: LogLevel::Info,
-        msg: "STATE: INITIAL -> PRE_COMM".into(),
-    });
-    on_event(HandshakeEvent::Status {
-        step: "Handshaking with scooter…".into(),
-        detail: Some("Exchanging session challenge".into()),
-    });
-    let pre_frame = build_pre_comm(ble, gen);
-    let mut pre_resp: Option<ParsedFrame> = None;
-    let mut last_pre_plain: Option<Vec<u8>> = None;
-
-    for attempt in 1..=cfg.pre_comm_retries {
-        crypto.reset_sn();
-        crypto.set_key(Some(bt_name), gen.initial_key2());
-        let ctr_before = crypto.counter();
-        let pre_enc = crypto.encrypt(&pre_frame);
-        let ctr_after = crypto.counter();
-        on_event(HandshakeEvent::Log {
-            level: LogLevel::Info,
-            msg: format!(
-                "TX PRE_COMM #{attempt} (plain={}B, enc={}B, ctr={ctr_before}->{ctr_after}): {}",
-                pre_frame.len(),
-                pre_enc.len(),
-                bytes_to_hex_space(&pre_enc)
-            ),
-        });
-        on_event(HandshakeEvent::Frame {
-            dir: "TX",
-            label: "PRE_COMM",
-            len: pre_frame.len(),
-            rc: None,
-            hex: bytes_to_hex_space(&pre_frame),
-        });
-        transport.send(&pre_enc).await?;
-
-        match transport.recv(cfg.pre_comm_timeout_ms).await {
-            Ok(resp_enc) => {
-                let (resp_plain, rc1) = crypto.decrypt(&resp_enc);
-                last_pre_plain = Some(resp_plain.clone());
-                let cls = classify_rx_frame(
-                    &resp_enc,
-                    &resp_plain,
-                    rc1,
-                    Some(&pre_enc),
-                    Some(&pre_frame),
-                    Some(CMD_PRE_COMM),
-                    Some(ble),
-                    false,
-                );
-                let mac_status = if rc1 == 0 { "pass" } else { "fail" };
-                // Redact challenge bytes in PRE_COMM response frame dump.
-                let redacted_pre_rx = if resp_plain.len() >= 23 && rc1 == 0 {
-                    format!(
-                        "{} <auth 16B redacted> {}",
-                        bytes_to_hex_space(&resp_plain[..7]),
-                        bytes_to_hex_space(&resp_plain[23..])
-                    )
-                } else {
-                    bytes_to_hex_space(&resp_plain)
-                };
-                on_event(HandshakeEvent::Frame {
-                    dir: "RX",
-                    label: "PRE_COMM",
-                    len: resp_plain.len(),
-                    rc: Some(rc1),
-                    hex: redacted_pre_rx,
-                });
-                on_event(HandshakeEvent::Log {
-                    level: if cls.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
-                    msg: format!(
-                        "RX PRE_COMM ({}B wire, {}B plain, decrypt_rc={rc1}, mac={mac_status}, {}): {}",
-                        resp_enc.len(),
-                        resp_plain.len(),
-                        cls.kind.as_str(),
-                        cls.note
-                    ),
-                });
-                if cls.kind == RxKind::EchoedPlain || cls.kind == RxKind::EchoedWire {
-                    return Err(HandshakeError::EchoedPreComm);
-                }
-                if rc1 != 0 {
-                    continue;
-                }
-                if let Some(parsed) = cls.parsed {
-                    if parsed.cmd == CMD_PRE_COMM && parsed.data.len() >= 30 {
-                        pre_resp = Some(parsed);
-                        break;
-                    }
-                }
-            }
-            Err(e) => {
-                if transport.is_closed() {
-                    return Err(e);
-                }
-                if attempt == cfg.pre_comm_retries {
-                    return Err(e);
-                }
-                on_event(HandshakeEvent::Log {
-                    level: LogLevel::Warn,
-                    msg: format!("PRE_COMM attempt {attempt}/{} timed out, retrying…", cfg.pre_comm_retries),
-                });
-            }
-        }
+/// Full Encryption2 handshake supporting ordered BLE name candidates
+/// (e.g., GATT Device Name `0x2A00` and advertised device name).
+pub async fn handshake_with_candidates<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    bt_name_candidates: &[String],
+    stored_password: Option<[u8; 16]>,
+    cfg: &HandshakeConfig,
+    on_event: &mut F,
+) -> Result<HandshakeResult, HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    let candidates = build_pre_comm_candidates(
+        bt_name_candidates,
+        cfg.gen,
+        cfg.pre_comm_retries,
+        cfg.allow_gen3_fallback,
+    );
+    if candidates.is_empty() {
+        return Err(HandshakeError::InvalidPreComm(
+            "no valid BLE device name available for key derivation".into(),
+        ));
     }
 
-    let resp = pre_resp.ok_or_else(|| {
-        HandshakeError::InvalidPreComm(
-            last_pre_plain
-                .as_deref()
-                .map(|b| format!("{}B (rc!=0 or malformed)", b.len()))
-                .unwrap_or_else(|| "none".into()),
-        )
-    })?;
+    // Phase 1: PRE_COMM
+    let pre = phase_pre_comm(transport, crypto, &candidates, cfg, on_event).await?;
+    let active_gen = pre.gen;
+    let active_name = pre.bt_name.clone();
+    let active_name_bytes = active_name.as_bytes();
 
-    let mut auth = [0u8; 16];
-    auth.copy_from_slice(&resp.data[..16]);
-    let mut sn = [0u8; 14];
-    sn.copy_from_slice(&resp.data[16..30]);
-    let sn_str = decode_ascii(&sn);
-    let has_stored_pwd = resp.index != 0;
+    // Activate SN mode with the freshly negotiated challenge.
+    *crypto = NbCrypto::new(active_gen.ecb_input());
+    crypto.set_auth_param(&pre.auth);
+    crypto.start_sn(); // counter = 1 -> next encrypt uses 2
+    let mut ctrs = CounterTracker::new();
 
     on_event(HandshakeEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "PRE_COMM parsed: board=0x{:02X} cmd=0x{:02X} idx={} data_len={} auth_len={} sn={sn_str} has_stored_pwd={has_stored_pwd}",
-            resp.board_id,
-            resp.cmd,
-            resp.index,
-            resp.data.len(),
-            auth.len(),
+            "SN mode armed: gen={}, name='{active_name}', ctr={}",
+            gen_label(active_gen),
+            crypto.counter()
         ),
     });
-    if !sn_str.is_empty() {
-        on_event(HandshakeEvent::SerialDetected(sn_str.clone()));
-    }
 
-    crypto.set_auth_param(&auth);
-    crypto.start_sn(); // counter = 1 -> next encrypt uses counter = 2
-    on_event(HandshakeEvent::Log {
-        level: LogLevel::Info,
-        msg: format!("SN mode activated: ctr={}", crypto.counter()),
-    });
-
-    // ── Phase 2: SET_PWD (skipped automatically when a stored key is supplied) ──
+    // Phase 2: SET_PWD (skipped when using a stored or manual password)
     let used_stored_password = stored_password.is_some();
-    let password: [u8; 16] = if let Some(saved) = stored_password {
+    let password = if let Some(saved) = stored_password {
         on_event(HandshakeEvent::Log {
             level: LogLevel::Info,
             msg: format!(
-                "STATE: PRE_COMM -> AUTH (skipping SET_PWD; stored key provided, has_stored_pwd={has_stored_pwd}, next_ctr={})",
-                crypto.counter() + 1
+                "STATE: PRE_COMM -> AUTH (using provided key; has_stored_pwd={}, next_ctr=2)",
+                pre.has_stored_pwd
             ),
         });
         on_event(HandshakeEvent::Status {
@@ -435,236 +585,601 @@ where
         });
         saved
     } else {
-        on_event(HandshakeEvent::Log {
-            level: LogLevel::Info,
-            msg: "STATE: PRE_COMM -> SET_PWD".into(),
+        if cfg.pre_set_pwd_settle_ms > 0 {
+            transport.sleep_ms(cfg.pre_set_pwd_settle_ms).await;
+        }
+        let sp = phase_set_pwd(
+            transport,
+            crypto,
+            &mut ctrs,
+            active_name_bytes,
+            &pre,
+            cfg,
+            on_event,
+        )
+        .await?;
+        ctrs.record_set_pwd_rx(sp.rx_ctr.map(|c| c as u16));
+        on_event(HandshakeEvent::PasswordAccepted {
+            sn: pre.sn_str.clone(),
+            password: sp.password,
         });
-        on_event(HandshakeEvent::PromptPowerButton { has_stored_pwd });
-        on_event(HandshakeEvent::Status {
-            step: "Press power button on scooter".into(),
-            detail: Some(if has_stored_pwd {
-                "Already paired to another app — tap the power button once to pair with NBDT.".into()
-            } else {
-                "Tap once to confirm pairing".into()
-            }),
-        });
-        if has_stored_pwd {
-            on_event(HandshakeEvent::Log {
-                level: LogLevel::Warn,
-                msg: "Scooter reports has_stored_pwd=true. Attempting SET_PWD (press power button once to overwrite, or enter your existing {SN}_decrypt key under Advanced).".into(),
-            });
+        if cfg.pre_auth_settle_ms > 0 {
+            transport.sleep_ms(cfg.pre_auth_settle_ms).await;
+        }
+        sp.password
+    };
+
+    // Phase 3: AUTH
+    phase_auth(
+        transport,
+        crypto,
+        &mut ctrs,
+        active_name_bytes,
+        &pre,
+        &password,
+        used_stored_password,
+        cfg,
+        on_event,
+    )
+    .await?;
+
+    // Leave crypto ready for authenticated COMM reads using a counter strictly above
+    // everything transmitted so far.
+    crypto.set_key(Some(&password), Some(&pre.auth));
+    crypto.set_counter(ctrs.tx_max);
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Ok,
+        msg: format!(
+            "STATE: AUTH -> COMM (authenticated, gen={}, next_ctr={})",
+            gen_label(active_gen),
+            crypto.counter() + 1
+        ),
+    });
+
+    Ok(HandshakeResult {
+        bt_name: active_name,
+        gen: active_gen,
+        password,
+        auth: pre.auth,
+        sn: pre.sn,
+        sn_str: pre.sn_str,
+        has_stored_pwd: pre.has_stored_pwd,
+        used_stored_password,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: PRE_COMM
+// ---------------------------------------------------------------------------
+
+async fn phase_pre_comm<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    candidates: &[PreCommCandidate],
+    cfg: &HandshakeConfig,
+    on_event: &mut F,
+) -> Result<PreCommOutcome, HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "STATE: INIT -> PRE_COMM ({} candidate profile(s))",
+            candidates.len()
+        ),
+    });
+    on_event(HandshakeEvent::Status {
+        step: "Handshaking with scooter…".into(),
+        detail: Some("Exchanging session challenge".into()),
+    });
+
+    let mut tried_names: Vec<String> = Vec::new();
+    let mut tried_gen3 = false;
+    let mut saw_echo = false;
+    let mut last_detail = "no valid response".to_string();
+
+    for cand in candidates {
+        if !tried_names.contains(&cand.name) {
+            tried_names.push(cand.name.clone());
+        }
+        if cand.gen == ProtocolGen::Gen3 {
+            tried_gen3 = true;
         }
 
-        crypto.set_key(Some(bt_name), Some(&auth));
-        let new_pwd = generate_password(&auth, transport.now_ms());
-        let pwd_frame = build_set_pwd(ble, &new_pwd, gen);
-        // Never log plaintext SET_PWD payload bytes (contains the 16-byte password).
-        let redacted_pwd_frame = format!(
-            "{} <password 16B redacted>",
-            bytes_to_hex_space(&pwd_frame[..7])
-        );
+        let name_bytes = cand.name.as_bytes();
+        let pre_frame = build_pre_comm(cfg.ble_board, cand.gen);
 
-        // Encrypt with a strictly increasing counter on every retry (docs/encryption.md
-        // replay check rejects counter <= last_counter; matches segway_ble_client.py).
-        let ctr_before = crypto.counter();
-        let mut last_pwd_enc = crypto.encrypt(&pwd_frame);
-        let ctr_after = crypto.counter();
-        on_event(HandshakeEvent::Log {
-            level: LogLevel::Info,
-            msg: format!(
-                "TX SET_PWD #0 (plain={}B, enc={}B, ctr={ctr_before}->{ctr_after})",
-                pwd_frame.len(),
-                last_pwd_enc.len()
-            ),
-        });
-        on_event(HandshakeEvent::Frame {
-            dir: "TX",
-            label: "SET_PWD",
-            len: pwd_frame.len(),
-            rc: None,
-            hex: redacted_pwd_frame.clone(),
-        });
-        transport.send(&last_pwd_enc).await?;
-
-        let start = transport.now_ms();
-        let deadline = start + cfg.set_pwd_deadline_ms;
-        let mut last_send = start;
-        let mut waiting_for_btn = false;
-        let mut accepted = false;
-        let mut retry_num = 0usize;
-
-        while transport.now_ms() < deadline {
+        for attempt in 1..=cand.max_attempts {
             if transport.is_closed() {
-                return Err(HandshakeError::Disconnected("during pairing wait".into()));
+                return Err(HandshakeError::Disconnected("during PRE_COMM".into()));
             }
-            let now_loop = transport.now_ms();
-            let remaining = (deadline - now_loop).max(0) as u32;
-            if remaining == 0 {
-                break;
-            }
-            // Keep retries strictly paced at set_pwd_retry_ms even if invalid rc!=0 frames arrive.
-            let wait_ms = if waiting_for_btn {
-                cfg.set_pwd_retry_ms.min(remaining)
-            } else {
-                let until_retry = ((last_send + cfg.set_pwd_retry_ms as i64) - now_loop).max(1) as u32;
-                until_retry.min(remaining)
-            };
+            // Clear stale bytes so a delayed reply from an earlier attempt cannot
+            // install an outdated `auth` challenge.
+            transport.drain_rx();
 
-            let e2 = match transport.recv(wait_ms).await {
-                Ok(data) => data,
-                Err(e) => {
-                    if transport.is_closed() {
-                        return Err(e);
-                    }
-                    let now = transport.now_ms();
-                    if !waiting_for_btn && now - last_send >= cfg.set_pwd_retry_ms as i64 && now < deadline {
-                        retry_num += 1;
-                        last_send = now;
-                        let cb = crypto.counter();
-                        last_pwd_enc = crypto.encrypt(&pwd_frame);
-                        let ca = crypto.counter();
-                        on_event(HandshakeEvent::Log {
-                            level: LogLevel::Info,
-                            msg: format!(
-                                "TX SET_PWD retry #{retry_num} (plain={}B, enc={}B, ctr={cb}->{ca})",
-                                pwd_frame.len(),
-                                last_pwd_enc.len()
-                            ),
-                        });
-                        on_event(HandshakeEvent::Frame {
-                            dir: "TX",
-                            label: "SET_PWD",
-                            len: pwd_frame.len(),
-                            rc: None,
-                            hex: redacted_pwd_frame.clone(),
-                        });
-                        transport.send(&last_pwd_enc).await?;
-                    }
-                    continue;
-                }
-            };
+            *crypto = NbCrypto::new(cand.gen.ecb_input());
+            crypto.reset_sn();
+            crypto.set_key(Some(name_bytes), cand.gen.initial_key2());
+            let pre_enc = crypto.encrypt(&pre_frame);
 
-            let (p2, rc2) = crypto.decrypt(&e2);
-            let cls2 = classify_rx_frame(
-                &e2,
-                &p2,
-                rc2,
-                Some(&last_pwd_enc),
-                Some(&pwd_frame),
-                Some(CMD_SET_PWD),
-                Some(ble),
-                has_stored_pwd,
-            );
-            let mac_status = if rc2 == 0 { "pass" } else { "fail" };
-            on_event(HandshakeEvent::Frame {
-                dir: "RX",
-                label: "SET_PWD",
-                len: p2.len(),
-                rc: Some(rc2),
-                hex: bytes_to_hex_space(&p2),
-            });
             on_event(HandshakeEvent::Log {
-                level: if cls2.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
+                level: LogLevel::Info,
                 msg: format!(
-                    "RX SET_PWD ({}B wire, {}B plain, decrypt_rc={rc2}, mac={mac_status}, rxCtr={:?}, {}): {}",
-                    e2.len(),
-                    p2.len(),
-                    cls2.rx_ctr,
-                    cls2.kind.as_str(),
-                    cls2.note
+                    "TX PRE_COMM [{} '{}' #{attempt}/{}] (plain={}B, enc={}B, ctr=0): {}",
+                    gen_label(cand.gen),
+                    cand.name,
+                    cand.max_attempts,
+                    pre_frame.len(),
+                    pre_enc.len(),
+                    bytes_to_hex_space(&pre_enc)
                 ),
             });
+            on_event(HandshakeEvent::Frame {
+                dir: "TX",
+                label: "PRE_COMM",
+                len: pre_frame.len(),
+                rc: None,
+                hex: bytes_to_hex_space(&pre_frame),
+            });
+            transport.send(&pre_enc).await?;
 
-            if cls2.kind == RxKind::EchoedWire || cls2.kind == RxKind::EchoedPlain {
+            let deadline = transport.now_ms() + cfg.pre_comm_timeout_ms as i64;
+            let mut move_next_candidate = false;
+
+            while transport.now_ms() < deadline {
+                let rem = (deadline - transport.now_ms()).max(1) as u32;
+                let resp_enc = match transport.recv(rem).await {
+                    Ok(data) => data,
+                    Err(e) => {
+                        if transport.is_closed() {
+                            return Err(e);
+                        }
+                        last_detail = format!("timeout ({}ms) with {} '{}'", cfg.pre_comm_timeout_ms, gen_label(cand.gen), cand.name);
+                        on_event(HandshakeEvent::Log {
+                            level: LogLevel::Warn,
+                            msg: format!("PRE_COMM timeout: {last_detail}"),
+                        });
+                        break;
+                    }
+                };
+
+                if resp_enc.len() >= 2 && resp_enc[0] == SYNC1 && resp_enc[1] != cand.gen.sync2() {
+                    let seen = if resp_enc[1] == SYNC2_GEN2 {
+                        "gen2(0x5AA5)"
+                    } else if resp_enc[1] == SYNC2_GEN3 {
+                        "gen3(0x5AB5)"
+                    } else {
+                        "unknown"
+                    };
+                    on_event(HandshakeEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!(
+                            "PRE_COMM sync mismatch: sent {}, received {seen} (0x{:02X})",
+                            gen_label(cand.gen),
+                            resp_enc[1]
+                        ),
+                    });
+                }
+
+                let (resp_plain, rc) = crypto.decrypt(&resp_enc);
+                let cls = classify_rx_frame(
+                    &resp_enc,
+                    &resp_plain,
+                    rc,
+                    Some(&pre_enc),
+                    Some(&pre_frame),
+                    Some(CMD_PRE_COMM),
+                    Some(cfg.ble_board),
+                    false,
+                );
+                let mac_status = if rc == 0 { "pass" } else { "fail" };
+
+                on_event(HandshakeEvent::Frame {
+                    dir: "RX",
+                    label: "PRE_COMM",
+                    len: resp_plain.len(),
+                    rc: Some(rc),
+                    hex: redact_pre_comm_rx(&resp_plain, rc),
+                });
+                on_event(HandshakeEvent::Log {
+                    level: if cls.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
+                    msg: format!(
+                        "RX PRE_COMM [{} '{}'] ({}B wire, {}B plain, rc={rc}, mac={mac_status}, {}): {}",
+                        gen_label(cand.gen),
+                        cand.name,
+                        resp_enc.len(),
+                        resp_plain.len(),
+                        cls.kind.as_str(),
+                        cls.note
+                    ),
+                });
+
+                if cls.kind == RxKind::EchoedWire || cls.kind == RxKind::EchoedPlain {
+                    saw_echo = true;
+                    last_detail = format!("echoed with {} '{}'", gen_label(cand.gen), cand.name);
+                    move_next_candidate = true;
+                    break;
+                }
+
+                if rc != 0 {
+                    last_detail = format!(
+                        "{}B checksum/MAC mismatch (rc={rc}) with {} '{}'",
+                        resp_enc.len(),
+                        gen_label(cand.gen),
+                        cand.name
+                    );
+                    continue;
+                }
+
+                let Some(parsed) = cls.parsed else {
+                    continue;
+                };
+                let board_ok = parsed.board_id == cfg.ble_board || parsed.board_id == 0x21;
+                if !board_ok || parsed.cmd != CMD_PRE_COMM || parsed.data.len() < 30 {
+                    last_detail = format!(
+                        "unexpected frame board=0x{:02X} cmd=0x{:02X} data_len={}",
+                        parsed.board_id,
+                        parsed.cmd,
+                        parsed.data.len()
+                    );
+                    continue;
+                }
+
+                let mut auth = [0u8; 16];
+                auth.copy_from_slice(&parsed.data[..16]);
+                if all_zero(&auth) {
+                    last_detail = "PRE_COMM returned all-zero auth challenge".into();
+                    on_event(HandshakeEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: last_detail.clone(),
+                    });
+                    continue;
+                }
+                let mut sn = [0u8; 14];
+                sn.copy_from_slice(&parsed.data[16..30]);
+                let sn_str = decode_ascii(&sn);
+                let has_stored_pwd = parsed.index != 0;
+
+                on_event(HandshakeEvent::Log {
+                    level: LogLevel::Ok,
+                    msg: format!(
+                        "PRE_COMM OK [{} '{}']: board=0x{:02X} idx={} sn={sn_str} has_stored_pwd={has_stored_pwd}",
+                        gen_label(cand.gen),
+                        cand.name,
+                        parsed.board_id,
+                        parsed.index,
+                    ),
+                });
+                if !sn_str.is_empty() {
+                    on_event(HandshakeEvent::SerialDetected(sn_str.clone()));
+                }
+
+                return Ok(PreCommOutcome {
+                    bt_name: cand.name.clone(),
+                    gen: cand.gen,
+                    auth,
+                    sn,
+                    sn_str,
+                    has_stored_pwd,
+                });
+            }
+
+            if move_next_candidate {
+                break;
+            }
+        }
+    }
+
+    if saw_echo {
+        Err(HandshakeError::EchoedPreComm {
+            tried_names,
+            tried_gen3,
+        })
+    } else {
+        Err(HandshakeError::InvalidPreComm(last_detail))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: SET_PWD
+// ---------------------------------------------------------------------------
+
+async fn phase_set_pwd<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    ctrs: &mut CounterTracker,
+    bt_name: &[u8],
+    pre: &PreCommOutcome,
+    cfg: &HandshakeConfig,
+    on_event: &mut F,
+) -> Result<SetPwdOutcome, HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Info,
+        msg: "STATE: PRE_COMM -> SET_PWD".into(),
+    });
+    on_event(HandshakeEvent::PromptPowerButton {
+        has_stored_pwd: pre.has_stored_pwd,
+    });
+    on_event(HandshakeEvent::Status {
+        step: "Press power button on scooter".into(),
+        detail: Some(if pre.has_stored_pwd {
+            "Scooter already has a pairing key — tap power button once to pair with NBDT.".into()
+        } else {
+            "Tap once to confirm pairing".into()
+        }),
+    });
+    if pre.has_stored_pwd {
+        on_event(HandshakeEvent::Log {
+            level: LogLevel::Warn,
+            msg: "has_stored_pwd=true — attempting SET_PWD (press power button once to overwrite, or enter existing 32-hex key under Advanced).".into(),
+        });
+    }
+
+    crypto.set_key(Some(bt_name), Some(&pre.auth));
+    // Generate one 16-byte pairing key for the entire SET_PWD phase
+    // (browser uses crypto.getRandomValues, matching g3-connect).
+    let new_pwd = transport.random_password(&pre.auth);
+    let pwd_frame = build_set_pwd(cfg.ble_board, &new_pwd, pre.gen);
+    let redacted_tx = redact_set_pwd_tx(&pwd_frame);
+
+    let send_set_pwd = |crypto: &mut NbCrypto, ctrs: &mut CounterTracker| {
+        let cb = crypto.counter();
+        let enc = crypto.encrypt(&pwd_frame);
+        let ca = crypto.counter();
+        ctrs.record_tx(ca);
+        (enc, cb, ca)
+    };
+
+    let (mut last_pwd_enc, cb, ca) = send_set_pwd(crypto, ctrs);
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "TX SET_PWD #0 (plain={}B, enc={}B, ctr={cb}->{ca})",
+            pwd_frame.len(),
+            last_pwd_enc.len()
+        ),
+    });
+    on_event(HandshakeEvent::Frame {
+        dir: "TX",
+        label: "SET_PWD",
+        len: pwd_frame.len(),
+        rc: None,
+        hex: redacted_tx.clone(),
+    });
+    transport.send(&last_pwd_enc).await?;
+
+    let start = transport.now_ms();
+    let deadline = start + cfg.set_pwd_deadline_ms;
+    let mut last_send = start;
+    let mut waiting_for_btn = false;
+    let mut retry_num = 0usize;
+
+    while transport.now_ms() < deadline {
+        if transport.is_closed() {
+            return Err(HandshakeError::Disconnected("during SET_PWD wait".into()));
+        }
+        let now_loop = transport.now_ms();
+        let remaining = (deadline - now_loop).max(0) as u32;
+        if remaining == 0 {
+            break;
+        }
+        let can_retry = retry_num < cfg.set_pwd_max_retries;
+        let wait_ms = if can_retry {
+            let until_retry = ((last_send + cfg.set_pwd_retry_ms as i64) - now_loop).max(1) as u32;
+            until_retry.min(remaining)
+        } else {
+            remaining.min(cfg.set_pwd_retry_ms.max(1000))
+        };
+
+        let resp_enc = match transport.recv(wait_ms).await {
+            Ok(data) => data,
+            Err(e) => {
+                if transport.is_closed() {
+                    return Err(e);
+                }
+                let now = transport.now_ms();
+                if can_retry
+                    && now - last_send >= cfg.set_pwd_retry_ms as i64
+                    && now < deadline
+                {
+                    retry_num += 1;
+                    last_send = now;
+                    let (enc, cb, ca) = send_set_pwd(crypto, ctrs);
+                    last_pwd_enc = enc;
+                    on_event(HandshakeEvent::Log {
+                        level: LogLevel::Info,
+                        msg: format!(
+                            "TX SET_PWD retry #{retry_num}/{} (plain={}B, enc={}B, ctr={cb}->{ca})",
+                            cfg.set_pwd_max_retries,
+                            pwd_frame.len(),
+                            last_pwd_enc.len()
+                        ),
+                    });
+                    on_event(HandshakeEvent::Frame {
+                        dir: "TX",
+                        label: "SET_PWD",
+                        len: pwd_frame.len(),
+                        rc: None,
+                        hex: redacted_tx.clone(),
+                    });
+                    transport.send(&last_pwd_enc).await?;
+                }
                 continue;
             }
-            // Strictly enforce MAC validation — never parse or accept rc != 0 frames.
-            if rc2 != 0 {
-                continue;
+        };
+
+        let (plain, rc) = crypto.decrypt(&resp_enc);
+        let cls = classify_rx_frame(
+            &resp_enc,
+            &plain,
+            rc,
+            Some(&last_pwd_enc),
+            Some(&pwd_frame),
+            Some(CMD_SET_PWD),
+            Some(cfg.ble_board),
+            pre.has_stored_pwd,
+        );
+        let mac_status = if rc == 0 { "pass" } else { "fail" };
+
+        on_event(HandshakeEvent::Frame {
+            dir: "RX",
+            label: "SET_PWD",
+            len: plain.len(),
+            rc: Some(rc),
+            hex: bytes_to_hex_space(&plain),
+        });
+        on_event(HandshakeEvent::Log {
+            level: if cls.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
+            msg: format!(
+                "RX SET_PWD ({}B wire, {}B plain, rc={rc}, mac={mac_status}, rxCtr={:?}, {}): {}",
+                resp_enc.len(),
+                plain.len(),
+                cls.rx_ctr,
+                cls.kind.as_str(),
+                cls.note
+            ),
+        });
+
+        if cls.kind == RxKind::EchoedWire || cls.kind == RxKind::EchoedPlain {
+            continue;
+        }
+        if rc != 0 {
+            on_event(HandshakeEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "RX SET_PWD raw wire: {} | plain: {}",
+                    bytes_to_hex_space(&resp_enc),
+                    bytes_to_hex_space(&plain)
+                ),
+            });
+            if let Some(alt_match) = probe_alt_key_label(
+                &resp_enc,
+                pre.gen.ecb_input(),
+                &pre.auth,
+                bt_name,
+                &pre.sn,
+                Some(&new_pwd),
+            ) {
+                on_event(HandshakeEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("DIAGNOSTIC ONLY (ignored): rc!=0 SET_PWD matched {alt_match}"),
+                });
             }
-            let Some(resp2) = cls2.parsed else {
-                continue;
-            };
-            if resp2.cmd != CMD_SET_PWD {
-                continue;
+            continue;
+        }
+        let Some(resp) = cls.parsed else {
+            continue;
+        };
+        if resp.cmd != CMD_SET_PWD {
+            continue;
+        }
+        // Chained counter (verified against g3-connect/tests/chained-counter.json):
+        // once a frame passes MAC verification, advance our counter to at least rxCtr.
+        if let Some(rx_c) = cls.rx_ctr {
+            let rx_u32 = u32::from(rx_c);
+            if rx_u32 > 0 {
+                ctrs.record_tx(rx_u32);
+                crypto.set_counter(crypto.counter().max(rx_u32));
             }
-            if resp2.index == 0 {
+        }
+        match resp.index {
+            0 => {
                 if !waiting_for_btn {
                     waiting_for_btn = true;
                     on_event(HandshakeEvent::Log {
                         level: LogLevel::Info,
-                        msg: "STATE: SET_PWD -> WAITING_FOR_BUTTON (index=0; retries paused)".into(),
+                        msg: "STATE: SET_PWD -> WAITING_FOR_BUTTON (index=0 acknowledged; keeping 500ms repeat)"
+                            .into(),
                     });
                     on_event(HandshakeEvent::WaitingConfirmation);
                 }
-                continue;
             }
-            if resp2.index == 1 {
-                accepted = true;
-                let tx_before_sync = crypto.counter();
-                // Align with scooterhacking/NinebotCrypto ProtocolNinebot.kt: if SET_PWD
-                // retried ahead of the scooter's reply counter (e.g. txCtr=5, rxCtr=2),
-                // resync counter to rxCtr so AUTH goes out at rxCtr + 1 (e.g. ctr=3).
-                if let Some(rx_ctr) = cls2.rx_ctr {
-                    let rx_u32 = rx_ctr as u32;
-                    if rx_u32 > 0 && tx_before_sync > rx_u32 {
-                        crypto.set_counter(rx_u32);
-                    }
-                }
+            1 => {
                 on_event(HandshakeEvent::Log {
                     level: LogLevel::Ok,
                     msg: format!(
-                        "SET_PWD confirmed (retries={retry_num}, txCtr={tx_before_sync}, rxCtr={:?}, syncedCtr={}).",
-                        cls2.rx_ctr,
-                        crypto.counter()
+                        "SET_PWD confirmed (retries={retry_num}, txMax={}, rxCtr={:?}).",
+                        ctrs.tx_max, cls.rx_ctr
                     ),
                 });
-                break;
+                return Ok(SetPwdOutcome {
+                    password: new_pwd,
+                    rx_ctr: cls.rx_ctr.map(u32::from),
+                });
             }
-            return Err(HandshakeError::SetPwdRejected { index: resp2.index });
+            other => {
+                return Err(HandshakeError::SetPwdRejected { index: other });
+            }
         }
+    }
 
-        if !accepted {
-            return Err(HandshakeError::SetPwdTimeout);
-        }
+    Err(HandshakeError::SetPwdTimeout)
+}
 
-        on_event(HandshakeEvent::PasswordAccepted {
-            sn: sn_str.clone(),
-            password: new_pwd,
-        });
-        on_event(HandshakeEvent::Log {
-            level: LogLevel::Info,
-            msg: "STATE: SET_PWD -> AUTH".into(),
-        });
-        // Give the scooter firmware a short beat to switch session key state before AUTH.
-        transport.sleep_ms(100).await;
-        new_pwd
-    };
+// ---------------------------------------------------------------------------
+// Phase 3: AUTH (dual-counter schedule reconciling rxCtr+1 and txMax+1)
+// ---------------------------------------------------------------------------
 
-    // ── Phase 3: AUTH ──
+#[allow(clippy::too_many_arguments)]
+async fn phase_auth<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    ctrs: &mut CounterTracker,
+    bt_name: &[u8],
+    pre: &PreCommOutcome,
+    password: &[u8; 16],
+    used_stored_password: bool,
+    cfg: &HandshakeConfig,
+    on_event: &mut F,
+) -> Result<(), HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Info,
+        msg: "STATE: SET_PWD -> AUTH".into(),
+    });
     on_event(HandshakeEvent::Status {
         step: "Finalizing secure session…".into(),
         detail: None,
     });
-    let auth_frame = build_auth(ble, &sn, gen);
-    let mut resp3: Option<ParsedFrame> = None;
+
+    let auth_frame = build_auth(cfg.ble_board, &pre.sn, pre.gen);
+    crypto.set_key(Some(password), Some(&pre.auth));
+
+    let start = transport.now_ms();
+    let deadline = start + 10_000;
+    let mut last_send: i64 = start - 500;
+    let mut attempt = 0usize;
     let mut last_rc: Option<u8> = None;
 
-    let auth_plan: [(&str, &[u8], usize); 2] = [
-        ("password+auth", &password, 3),
-        ("name+auth", bt_name, 1),
-    ];
-
-    'plan: for (label, k1, max_tries) in auth_plan {
-        crypto.set_key(Some(k1), Some(&auth));
-        for attempt in 1..=max_tries {
-            let ctr_before = crypto.counter();
+    // Match g3-connect verbatim: repeat AUTH every 500ms for up to 10s with
+    // strictly chained counters and only accept rc=0, cmd=0x5D, index=1.
+    while transport.now_ms() < deadline {
+        if transport.is_closed() {
+            return Err(HandshakeError::Disconnected("during AUTH".into()));
+        }
+        let now = transport.now_ms();
+        if attempt == 0 || now - last_send >= 500 {
+            attempt += 1;
+            last_send = now;
+            let base = crypto.counter().max(ctrs.tx_max).max(ctrs.set_pwd_rx_ctr.unwrap_or(1));
+            crypto.set_counter(base);
+            let cb = crypto.counter();
             let auth_enc = crypto.encrypt(&auth_frame);
-            let ctr_after = crypto.counter();
+            let ca = crypto.counter();
+            ctrs.record_tx(ca);
             on_event(HandshakeEvent::Log {
                 level: LogLevel::Info,
                 msg: format!(
-                    "TX AUTH [{label} #{attempt}] (plain={}B, enc={}B, ctr={ctr_before}->{ctr_after})",
+                    "TX AUTH #{attempt} (plain={}B, enc={}B, ctr={cb}->{ca})",
                     auth_frame.len(),
                     auth_enc.len()
                 ),
@@ -677,97 +1192,107 @@ where
                 hex: bytes_to_hex_space(&auth_frame),
             });
             transport.send(&auth_enc).await?;
+        }
 
-            let attempt_deadline = transport.now_ms() + cfg.auth_timeout_ms as i64;
-            while transport.now_ms() < attempt_deadline {
-                let rem = (attempt_deadline - transport.now_ms()).max(0) as u32;
-                if rem == 0 {
-                    break;
+        let rem = (deadline - transport.now_ms()).max(0) as u32;
+        if rem == 0 {
+            break;
+        }
+        let wait_ms = ((last_send + 500) - transport.now_ms()).max(1) as u32;
+        let resp_enc = match transport.recv(wait_ms.min(rem)).await {
+            Ok(data) => data,
+            Err(e) => {
+                if transport.is_closed() {
+                    return Err(e);
                 }
-                let e3 = match transport.recv(rem).await {
-                    Ok(data) => data,
-                    Err(e) => {
-                        if transport.is_closed() {
-                            return Err(e);
-                        }
-                        on_event(HandshakeEvent::Log {
-                            level: LogLevel::Warn,
-                            msg: format!("AUTH: no reply with {label} (attempt {attempt}/{max_tries})"),
-                        });
-                        break;
-                    }
-                };
-                let (p3, rc3) = crypto.decrypt(&e3);
-                last_rc = Some(rc3);
-                let mac_status = if rc3 == 0 { "pass" } else { "fail" };
-                let cls3 = classify_rx_frame(
-                    &e3,
-                    &p3,
-                    rc3,
-                    Some(&auth_enc),
-                    Some(&auth_frame),
-                    Some(CMD_AUTH),
-                    Some(ble),
-                    has_stored_pwd,
-                );
-                on_event(HandshakeEvent::Frame {
-                    dir: "RX",
-                    label: "AUTH",
-                    len: p3.len(),
-                    rc: Some(rc3),
-                    hex: bytes_to_hex_space(&p3),
-                });
+                continue;
+            }
+        };
+
+        let (plain, rc) = crypto.decrypt(&resp_enc);
+        last_rc = Some(rc);
+        let cls = classify_rx_frame(
+            &resp_enc,
+            &plain,
+            rc,
+            None,
+            Some(&auth_frame),
+            Some(CMD_AUTH),
+            Some(cfg.ble_board),
+            pre.has_stored_pwd,
+        );
+        let mac_status = if rc == 0 { "pass" } else { "fail" };
+
+        on_event(HandshakeEvent::Frame {
+            dir: "RX",
+            label: "AUTH",
+            len: plain.len(),
+            rc: Some(rc),
+            hex: bytes_to_hex_space(&plain),
+        });
+        on_event(HandshakeEvent::Log {
+            level: if cls.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
+            msg: format!(
+                "RX AUTH ({}B wire, {}B plain, rc={rc}, mac={mac_status}, rxCtr={:?}, {}): {}",
+                resp_enc.len(),
+                plain.len(),
+                cls.rx_ctr,
+                cls.kind.as_str(),
+                cls.note
+            ),
+        });
+
+        if rc != 0 {
+            on_event(HandshakeEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "RX AUTH raw wire: {} | plain: {}",
+                    bytes_to_hex_space(&resp_enc),
+                    bytes_to_hex_space(&plain)
+                ),
+            });
+            if let Some(alt_match) = probe_alt_key_label(
+                &resp_enc,
+                pre.gen.ecb_input(),
+                &pre.auth,
+                bt_name,
+                &pre.sn,
+                Some(password),
+            ) {
                 on_event(HandshakeEvent::Log {
-                    level: if cls3.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
-                    msg: format!(
-                        "RX AUTH [{label}] ({}B wire, {}B plain, decrypt_rc={rc3}, mac={mac_status}, rxCtr={:?}, {}): {}",
-                        e3.len(),
-                        p3.len(),
-                        cls3.rx_ctr,
-                        cls3.kind.as_str(),
-                        cls3.note
-                    ),
+                    level: LogLevel::Warn,
+                    msg: format!("DIAGNOSTIC ONLY (ignored): rc!=0 AUTH matched {alt_match}"),
                 });
-                if rc3 != 0 {
-                    continue;
-                }
-                if let Some(parsed) = cls3.parsed {
-                    if parsed.cmd == CMD_AUTH {
-                        resp3 = Some(parsed);
-                        break 'plan;
-                    }
-                }
+            }
+            continue;
+        }
+
+        if let Some(rx_c) = cls.rx_ctr {
+            let rx_u32 = u32::from(rx_c);
+            if rx_u32 > 0 {
+                ctrs.record_tx(rx_u32);
+                crypto.set_counter(crypto.counter().max(rx_u32));
             }
         }
+        let Some(parsed) = cls.parsed else {
+            continue;
+        };
+        if parsed.cmd != CMD_AUTH {
+            continue;
+        }
+        if parsed.index != 1 {
+            return Err(HandshakeError::AuthRejected {
+                used_stored_password,
+                index: parsed.index,
+            });
+        }
+        return Ok(());
     }
 
-    let Some(final_auth) = resp3 else {
-        return Err(HandshakeError::AuthFailed {
-            used_stored_password,
-            mac_mismatch: last_rc == Some(1),
-            detail: "no valid response from scooter".into(),
-        });
-    };
-    if final_auth.index != 1 {
-        return Err(HandshakeError::AuthRejected {
-            used_stored_password,
-            index: final_auth.index,
-        });
-    }
-
-    crypto.set_key(Some(&password), Some(&auth));
-    on_event(HandshakeEvent::Log {
-        level: LogLevel::Ok,
-        msg: "STATE: AUTH -> COMM (authenticated)".into(),
-    });
-
-    Ok(HandshakeResult {
-        password,
-        auth,
-        sn,
-        sn_str,
-        has_stored_pwd,
+    Err(HandshakeError::AuthFailed {
         used_stored_password,
+        mac_mismatch: last_rc == Some(1),
+        detail: "no valid AUTH confirmation within 10s".into(),
     })
 }
 
@@ -813,6 +1338,13 @@ where
             hex: bytes_to_hex_space(&plain),
         });
         if rc == 0 {
+            // Keep the Encryption2 chained counter ahead of verified scooter frames.
+            if let Some(rx_c) = read_wire_counter(&resp_enc) {
+                let rx_u32 = u32::from(rx_c);
+                if rx_u32 > 0 {
+                    crypto.set_counter(crypto.counter().max(rx_u32));
+                }
+            }
             return Ok(parse_frame(&plain));
         }
         on_event(HandshakeEvent::Log {
@@ -1044,5 +1576,67 @@ where
             warn_code,
             status_flags,
         },
+        extended: ExtendedHardware::default(),
+    })
+}
+
+/// Read extended X3 VCU (`0x16`) feature and display registers verified against Max G3 captures.
+/// All reads are non-fatal: unsupported registers return `None` while preserving successful values.
+pub async fn read_extended_hardware<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    roles: &BoardRoles,
+    gen: ProtocolGen,
+    on_event: &mut F,
+) -> Result<ExtendedHardware, HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    const TOTAL: usize = 10;
+    let mut step = 0usize;
+    let mut tick = |field: &'static str, on_event: &mut F| {
+        step += 1;
+        on_event(HandshakeEvent::ReadProgress { field, done: step, total: TOTAL });
+    };
+
+    tick("rFunDisplayBool (0x1B)", on_event);
+    let fun_display_bool = read_u16(transport, crypto, protocol::read_fun_display_bool(roles, gen), "FUN_D1", on_event).await?;
+    tick("rFunBool (0x1D)", on_event);
+    let fun_bool = read_u16(transport, crypto, protocol::read_fun_bool(roles, gen), "FUN_B1", on_event).await?;
+    tick("rFunBool2 (0x1E)", on_event);
+    let fun_bool2 = read_u16(transport, crypto, protocol::read_fun_bool2(roles, gen), "FUN_B2", on_event).await?;
+    tick("rFunBool3 (0x1F)", on_event);
+    let fun_bool3 = read_u16(transport, crypto, protocol::read_fun_bool3(roles, gen), "FUN_B3", on_event).await?;
+    tick("rInstumentKey (0x2E)", on_event);
+    let instrument_key = read_u16(transport, crypto, protocol::read_instrument_key(roles, gen), "INST_K", on_event).await?;
+    tick("rFunBool4 (0x2F)", on_event);
+    let fun_bool4 = read_u16(transport, crypto, protocol::read_fun_bool4(roles, gen), "FUN_B4", on_event).await?;
+    tick("rFunDisplayBool2 (0x30)", on_event);
+    let fun_display_bool2 = read_u16(transport, crypto, protocol::read_fun_display_bool2(roles, gen), "FUN_D2", on_event).await?;
+    tick("rFunDisplayBool3 (0x31)", on_event);
+    let fun_display_bool3 = read_u16(transport, crypto, protocol::read_fun_display_bool3(roles, gen), "FUN_D3", on_event).await?;
+    tick("rFunDisplayBool4 (0x32)", on_event);
+    let fun_display_bool4 = read_u16(transport, crypto, protocol::read_fun_display_bool4(roles, gen), "FUN_D4", on_event).await?;
+    tick("rFunDisplayBool5 (0x33)", on_event);
+    let fun_display_bool5 = read_u16(transport, crypto, protocol::read_fun_display_bool5(roles, gen), "FUN_D5", on_event).await?;
+
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Ok,
+        msg: "Extended hardware feature registers read complete.".into(),
+    });
+
+    Ok(ExtendedHardware {
+        fun_display_bool,
+        fun_bool,
+        fun_bool2,
+        fun_bool3,
+        instrument_key,
+        fun_bool4,
+        fun_display_bool2,
+        fun_display_bool3,
+        fun_display_bool4,
+        fun_display_bool5,
+        ..ExtendedHardware::default()
     })
 }

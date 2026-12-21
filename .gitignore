@@ -10,3 +10,6 @@ backend/vendor/.segway_session.json
 # Rust / WASM build outputs
 /target/
 /dist/
+
+# Local UI preview
+preview.html

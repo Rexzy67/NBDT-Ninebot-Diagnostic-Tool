@@ -25,8 +25,18 @@ pub const REG_ECU_VERSION: u8 = 0x17;
 pub const REG_MCU_VERSION: u8 = 0x18;
 pub const REG_BMS1_VERSION: u8 = 0x19;
 pub const REG_BMS2_VERSION: u8 = 0x1a;
+pub const REG_FUN_DISPLAY_BOOL: u8 = 0x1b;
 pub const REG_BOOL: u8 = 0x1c;
+pub const REG_FUN_BOOL: u8 = 0x1d;
+pub const REG_FUN_BOOL2: u8 = 0x1e;
+pub const REG_FUN_BOOL3: u8 = 0x1f;
 pub const REG_ECU_PN: u8 = 0x20;
+pub const REG_INSTRUMENT_KEY: u8 = 0x2e;
+pub const REG_FUN_BOOL4: u8 = 0x2f;
+pub const REG_FUN_DISPLAY_BOOL2: u8 = 0x30;
+pub const REG_FUN_DISPLAY_BOOL3: u8 = 0x31;
+pub const REG_FUN_DISPLAY_BOOL4: u8 = 0x32;
+pub const REG_FUN_DISPLAY_BOOL5: u8 = 0x33;
 pub const REG_RATED_SPEED: u8 = 0x46;
 pub const REG_LIMIT_SPEED: u8 = 0x48;
 pub const REG_BATTERY: u8 = 0x55;
@@ -183,6 +193,18 @@ pub fn read_current(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.bm
 pub fn read_bms_soc(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.bms1, REG_BMS_SOC, 2, g) }
 pub fn read_cycle_count(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.bms1, REG_BMS_CYCLE_COUNT, 2, g) }
 pub fn read_time_full(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.bms1, REG_TIME_FULL, 2, g) }
+
+// X3 Extended hardware / feature-flag readers (VCU = 0x16)
+pub fn read_fun_display_bool(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL, 2, g) }
+pub fn read_fun_bool(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_BOOL, 2, g) }
+pub fn read_fun_bool2(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_BOOL2, 2, g) }
+pub fn read_fun_bool3(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_BOOL3, 2, g) }
+pub fn read_instrument_key(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_INSTRUMENT_KEY, 2, g) }
+pub fn read_fun_bool4(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_BOOL4, 2, g) }
+pub fn read_fun_display_bool2(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL2, 2, g) }
+pub fn read_fun_display_bool3(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL3, 2, g) }
+pub fn read_fun_display_bool4(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL4, 2, g) }
+pub fn read_fun_display_bool5(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL5, 2, g) }
 
 pub fn fmt_version(v: Option<u16>) -> String {
     match v {

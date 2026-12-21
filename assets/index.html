@@ -3,26 +3,45 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="color-scheme" content="light dark" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0b0c" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
-  <title>NBDT — Ninebot X3 Diagnostic Tool</title>
-  <link rel="stylesheet" href="./style.css?v=20261221rs4" />
+  <link rel="icon" type="image/png" href="./nbdtools-mark.png" />
+  <title>NBDT - Connect</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./style.css?v=1.0.0" />
 </head>
 <body>
   <div id="app">
-    <div class="shell">
-      <section class="card busy-card" style="margin-top: 3rem;">
-        <div class="spinner"></div>
-        <h2 class="busy-title">Loading NBDT…</h2>
-      </section>
+    <div class="page">
+      <header class="site-header">
+        <div class="header-inner">
+          <div class="brand">
+            <img class="brand-logo" src="./nbdtools-logo.png" alt="NBDTools" height="24" />
+            <span class="brand-divider" aria-hidden="true"></span>
+            <span class="brand-long">Ninebot Diagnostic Tools</span>
+          </div>
+        </div>
+      </header>
+      <main class="main-wrap">
+        <section class="status-card loading-state">
+          <div class="spinner" aria-hidden="true"></div>
+          <div>
+            <div class="status-title">Starting NBDT…</div>
+            <div class="status-sub">Loading WebAssembly diagnostic runtime.</div>
+          </div>
+        </section>
+      </main>
     </div>
   </div>
   <script type="module">
-    import init from "./pkg/nbdt.js?v=20261221rs4";
+    import init from "./pkg/nbdt.js?v=1.0.0";
     init().catch((err) => {
       const app = document.getElementById("app");
       if (app) {
-        app.innerHTML = `<div class="shell"><div class="banner error"><strong>Failed to start app</strong><div class="banner-body">${String(err)}</div></div></div>`;
+        app.innerHTML = `<div class="page"><main class="main-wrap"><div class="banner error"><strong>Failed to start NBDT</strong><div class="banner-body">${String(err)}</div></div></main></div>`;
       }
     });
   </script>

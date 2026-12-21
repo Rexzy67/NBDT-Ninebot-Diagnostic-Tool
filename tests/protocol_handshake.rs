@@ -1,5 +1,5 @@
 //! Tests for X3 board detection, protocol builders/parsers, frame classification,
-//! and full async Encryption2 handshake + dashboard reads.
+//! and the rewritten Encryption2 handshake state machine + dashboard reads.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -9,12 +9,12 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use nbdt::boards::{match_model_by_sn, BoardRoles, SN_PREFIXES, SUPPORTED_HW_IDS};
 use nbdt::crypto::{hex_to_bytes, NbCrypto, FW_DATA};
 use nbdt::handshake::{
-    classify_rx_frame, handshake, read_dashboard, read_wire_counter, HandshakeConfig,
-    HandshakeError, RxKind, Transport,
+    classify_rx_frame, handshake, handshake_with_candidates, read_dashboard, read_wire_counter,
+    HandshakeConfig, HandshakeError, RxKind, Transport,
 };
 use nbdt::protocol::{
-    self, fmt_version, parse_frame, ProtocolGen, CMD_AUTH, CMD_PRE_COMM, CMD_READ_RESP, CMD_SET_PWD,
-    REG_BATTERY, REG_BATTERY_SN, REG_BLE_VERSION, REG_BMS1_VERSION, REG_BMS2_VERSION,
+    self, fmt_version, parse_frame, ProtocolGen, CMD_AUTH, CMD_PRE_COMM, CMD_READ_RESP,
+    CMD_SET_PWD, REG_BATTERY, REG_BATTERY_SN, REG_BLE_VERSION, REG_BMS1_VERSION, REG_BMS2_VERSION,
     REG_BMS_CYCLE_COUNT, REG_BMS_SOC, REG_BODY_TEMP, REG_CURRENT, REG_DIS_VERSION, REG_ECU_PN,
     REG_ECU_VERSION, REG_ERROR_CODE, REG_GEAR_MODE, REG_LEFT_MILEAGE, REG_LIMIT_SPEED,
     REG_MCU_PN, REG_MCU_VERSION, REG_MILEAGE, REG_RATED_SPEED, REG_RUNNING_TIME,
@@ -39,9 +39,13 @@ fn block_on<F: Future>(mut fut: F) -> F::Output {
 }
 
 fn device_frame(src: u8, cmd: u8, index: u8, data: &[u8]) -> Vec<u8> {
+    device_frame_gen(src, cmd, index, data, ProtocolGen::Gen2)
+}
+
+fn device_frame_gen(src: u8, cmd: u8, index: u8, data: &[u8], gen: ProtocolGen) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + data.len());
     out.push(0x5a);
-    out.push(0xa5);
+    out.push(gen.sync2());
     out.push(data.len() as u8);
     out.push(src);
     out.push(0x3e);
@@ -61,6 +65,7 @@ enum PeerPhase {
 
 struct MockScooter {
     crypto: NbCrypto,
+    gen: ProtocolGen,
     bt_name: Vec<u8>,
     auth: [u8; 16],
     sn: [u8; 14],
@@ -77,10 +82,16 @@ struct MockScooter {
 
 impl MockScooter {
     fn new(bt_name: &str, stored_password: Option<[u8; 16]>) -> Self {
+        Self::new_gen(bt_name, stored_password, ProtocolGen::Gen2)
+    }
+
+    fn new_gen(bt_name: &str, stored_password: Option<[u8; 16]>, gen: ProtocolGen) -> Self {
         let mut sn = [0u8; 14];
-        sn.copy_from_slice(bt_name.as_bytes());
+        let copy_len = bt_name.len().min(14);
+        sn[..copy_len].copy_from_slice(&bt_name.as_bytes()[..copy_len]);
         Self {
-            crypto: NbCrypto::new(FW_DATA),
+            crypto: NbCrypto::new(gen.ecb_input()),
+            gen,
             bt_name: bt_name.as_bytes().to_vec(),
             auth: [0x09, 0x4c, 0xed, 0x03, 0x84, 0xb7, 0x78, 0x9c, 0x01, 0x36, 0x23, 0x71, 0x4d, 0x79, 0x03, 0x8d],
             sn,
@@ -101,14 +112,19 @@ impl MockScooter {
         match self.phase {
             PeerPhase::PreComm => {
                 self.seen_counters.push(("pre_comm", ctr));
+                self.crypto = NbCrypto::new(self.gen.ecb_input());
                 self.crypto.reset_sn();
-                self.crypto.set_key(Some(&self.bt_name), Some(&FW_DATA));
-                let (_pt, rc) = self.crypto.decrypt(data);
-                assert_eq!(rc, 0);
+                self.crypto.set_key(Some(&self.bt_name), self.gen.initial_key2());
+                let (pt, rc) = self.crypto.decrypt(data);
+                if rc != 0 || data.get(1).copied() != Some(self.gen.sync2()) || pt.get(5).copied() != Some(CMD_PRE_COMM) {
+                    // Mimic real hardware echoing invalid PRE_COMM unchanged.
+                    self.rx_queue.push_back(data.to_vec());
+                    return;
+                }
                 let mut payload = Vec::with_capacity(30);
                 payload.extend_from_slice(&self.auth);
                 payload.extend_from_slice(&self.sn);
-                let resp = device_frame(0x04, CMD_PRE_COMM, 0x01, &payload);
+                let resp = device_frame_gen(0x04, CMD_PRE_COMM, 0x01, &payload, self.gen);
                 self.rx_queue.push_back(self.crypto.encrypt(&resp));
                 self.crypto.set_auth_param(&self.auth);
                 self.crypto.start_sn();
@@ -130,14 +146,13 @@ impl MockScooter {
                 }
                 self.password.copy_from_slice(&pt[7..23]);
                 if self.emit_bogus_rc1 {
-                    // Exact rc=1 packet captured on Max G3 1CGBF2620C0838
                     self.rx_queue.push_back(hex_to_bytes("5AA500B48A5B1FD65B77770002").unwrap());
                 }
                 if self.emit_waiting_idx0 {
-                    let wait = device_frame(0x04, CMD_SET_PWD, 0x00, &[]);
+                    let wait = device_frame_gen(0x04, CMD_SET_PWD, 0x00, &[], self.gen);
                     self.rx_queue.push_back(self.crypto.encrypt(&wait));
                 }
-                let ok = device_frame(0x04, CMD_SET_PWD, 0x01, &[]);
+                let ok = device_frame_gen(0x04, CMD_SET_PWD, 0x01, &[], self.gen);
                 self.rx_queue.push_back(self.crypto.encrypt(&ok));
                 self.phase = PeerPhase::Auth;
             }
@@ -148,7 +163,7 @@ impl MockScooter {
                 let (pt, rc) = self.crypto.decrypt(data);
                 assert_eq!(rc, 0);
                 assert_eq!(pt[5], CMD_AUTH);
-                let ok = device_frame(0x04, CMD_AUTH, 0x01, &[]);
+                let ok = device_frame_gen(0x04, CMD_AUTH, 0x01, &[], self.gen);
                 self.rx_queue.push_back(self.crypto.encrypt(&ok));
                 self.phase = PeerPhase::Ready;
             }
@@ -164,32 +179,32 @@ impl MockScooter {
                     (0x16, REG_ECU_PN) => b"VCU-PN-MAXG3-DE!".to_vec(),
                     (0x02, REG_MCU_PN) => b"MCU-PN-MAXG3-DE!".to_vec(),
                     (0x07, REG_BATTERY_SN) => b"BAT1SN12345678".to_vec(),
-                    (0x23, REG_DIS_VERSION) => 0x0152u16.to_le_bytes().to_vec(), // 1.5.2
-                    (0x04, REG_BLE_VERSION) => 0x0118u16.to_le_bytes().to_vec(), // 1.1.8
-                    (0x16, REG_ECU_VERSION) => 0x0143u16.to_le_bytes().to_vec(), // 1.4.3
-                    (0x16, REG_MCU_VERSION) => 0x0179u16.to_le_bytes().to_vec(), // 1.7.9
-                    (0x16, REG_BMS1_VERSION) => 0x0134u16.to_le_bytes().to_vec(), // 1.3.4
-                    (0x16, REG_BMS2_VERSION) => 0x0000u16.to_le_bytes().to_vec(), // 0.0.0
+                    (0x23, REG_DIS_VERSION) => 0x0152u16.to_le_bytes().to_vec(),
+                    (0x04, REG_BLE_VERSION) => 0x0118u16.to_le_bytes().to_vec(),
+                    (0x16, REG_ECU_VERSION) => 0x0143u16.to_le_bytes().to_vec(),
+                    (0x16, REG_MCU_VERSION) => 0x0179u16.to_le_bytes().to_vec(),
+                    (0x16, REG_BMS1_VERSION) => 0x0134u16.to_le_bytes().to_vec(),
+                    (0x16, REG_BMS2_VERSION) => 0x0000u16.to_le_bytes().to_vec(),
                     (0x16, REG_BATTERY) => 87u16.to_le_bytes().to_vec(),
                     (0x07, REG_BMS_SOC) => 86u16.to_le_bytes().to_vec(),
-                    (0x07, REG_VOLTAGE) => 5120u16.to_le_bytes().to_vec(), // 51.20 V
-                    (0x07, REG_CURRENT) => (-150i16).to_le_bytes().to_vec(), // -1.50 A
+                    (0x07, REG_VOLTAGE) => 5120u16.to_le_bytes().to_vec(),
+                    (0x07, REG_CURRENT) => (-150i16).to_le_bytes().to_vec(),
                     (0x07, REG_BMS_CYCLE_COUNT) => 12u16.to_le_bytes().to_vec(),
                     (0x07, REG_TIME_FULL) => 95u16.to_le_bytes().to_vec(),
                     (0x16, REG_SPEED) => 0u16.to_le_bytes().to_vec(),
                     (0x16, REG_LIMIT_SPEED) => 20u16.to_le_bytes().to_vec(),
                     (0x16, REG_RATED_SPEED) => 20u16.to_le_bytes().to_vec(),
-                    (0x16, REG_LEFT_MILEAGE) => 425u16.to_le_bytes().to_vec(), // 42.5 km
-                    (0x16, REG_MILEAGE) => 123_450u32.to_le_bytes().to_vec(), // 123.45 km
-                    (0x16, REG_SINGLE_MILEAGE) => 845u16.to_le_bytes().to_vec(), // 8.45 km
+                    (0x16, REG_LEFT_MILEAGE) => 425u16.to_le_bytes().to_vec(),
+                    (0x16, REG_MILEAGE) => 123_450u32.to_le_bytes().to_vec(),
+                    (0x16, REG_SINGLE_MILEAGE) => 845u16.to_le_bytes().to_vec(),
                     (0x16, REG_RUNNING_TIME) => 1520u16.to_le_bytes().to_vec(),
-                    (0x16, REG_BODY_TEMP) => 285i16.to_le_bytes().to_vec(), // 28.5 C
+                    (0x16, REG_BODY_TEMP) => 285i16.to_le_bytes().to_vec(),
                     (0x16, REG_GEAR_MODE) => 3u16.to_le_bytes().to_vec(),
                     (0x16, REG_ERROR_CODE) => 0u16.to_le_bytes().to_vec(),
                     (0x16, REG_WARN_CODE) => 0u16.to_le_bytes().to_vec(),
                     _ => vec![0, 0],
                 };
-                let resp = device_frame(board, CMD_READ_RESP, reg, &reply_data);
+                let resp = device_frame_gen(board, CMD_READ_RESP, reg, &reply_data, self.gen);
                 self.rx_queue.push_back(self.crypto.encrypt(&resp));
             }
         }
@@ -209,6 +224,10 @@ impl Transport for MockScooter {
             self.time_ms += timeout_ms as i64;
             Err(HandshakeError::Timeout("no reply".into()))
         }
+    }
+
+    fn drain_rx(&mut self) {
+        self.rx_queue.clear();
     }
 
     fn is_closed(&self) -> bool {
@@ -244,9 +263,7 @@ fn x3_models_and_all_16_sn_prefixes_match_and_e3_excluded() {
     assert_eq!(real.stock_speed, "20 km/h");
     assert_eq!(real.hw_id, 258);
 
-    // Lowercase & delimiter-wrapped
     assert_eq!(match_model_by_sn("nb-1k1e00001234").unwrap().model, "ZT3 Pro");
-    // E3 / unsupported excluded
     assert!(match_model_by_sn("S1DE300000001").is_none());
     assert!(match_model_by_sn("XXXX1234567890").is_none());
 }
@@ -256,7 +273,7 @@ fn frame_parse_and_classify_strict_mac() {
     let roles = BoardRoles::default();
     let pre = protocol::build_pre_comm(roles.ble, ProtocolGen::Gen2);
     assert_eq!(pre, [0x5a, 0xa5, 0x00, 0x3e, 0x04, 0x5b, 0x00]);
-    assert!(parse_frame(&pre).is_none()); // app->device has dst=0x04, not 0x3e
+    assert!(parse_frame(&pre).is_none());
 
     let tx_wire = hex_to_bytes("5AA5009345AB7D000062FF0000").unwrap();
     assert_eq!(read_wire_counter(&tx_wire), Some(0));
@@ -287,25 +304,24 @@ fn full_handshake_ignores_rc1_and_reads_complete_dashboard() {
 
     let mut crypto = NbCrypto::new(FW_DATA);
     let cfg = HandshakeConfig::default();
-    let mut events = Vec::new();
-    let hs = block_on(handshake(&mut scooter, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |ev| {
-        events.push(ev);
-    }))
-    .expect("handshake succeeds");
+    let hs = block_on(handshake(&mut scooter, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |_| {}))
+        .expect("handshake succeeds");
 
     assert!(hs.has_stored_pwd);
     assert!(!hs.used_stored_password);
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
-    // Exact counter invariant: PRE_COMM=0, SET_PWD=2, AUTH=3
-    assert_eq!(scooter.seen_counters, vec![("pre_comm", 0), ("set_pwd", 2), ("auth", 3)]);
+    assert_eq!(hs.gen, ProtocolGen::Gen2);
+    // MockScooter emits waiting idx=0 (rxCtr=2) then confirmed idx=1 (rxCtr=3),
+    // so the rewritten handshake sends AUTH at rxCtr + 1 = 4.
+    assert_eq!(scooter.seen_counters, vec![("pre_comm", 0), ("set_pwd", 2), ("auth", 4)]);
 
     let dash = block_on(read_dashboard(
         &mut scooter,
         &mut crypto,
-        "1CGBF2620C0838",
+        &hs.bt_name,
         &hs.sn_str,
         &BoardRoles::default(),
-        ProtocolGen::Gen2,
+        hs.gen,
         &mut |_| {},
     ))
     .expect("dashboard read succeeds");
@@ -326,7 +342,6 @@ fn full_handshake_ignores_rc1_and_reads_complete_dashboard() {
     assert_eq!(dash.telemetry.odometer_km, Some(123.45));
     assert_eq!(dash.telemetry.error_code, Some(0));
 
-    // Reconnect with saved password skips SET_PWD and sends AUTH at counter=2
     let mut scooter2 = MockScooter::new("1CGBF2620C0838", Some(hs.password));
     let mut crypto2 = NbCrypto::new(FW_DATA);
     let hs2 = block_on(handshake(
@@ -352,11 +367,9 @@ fn set_pwd_retry_strictly_increments_counter() {
     let hs = block_on(handshake(&mut scooter, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |_| {}))
         .expect("handshake succeeds after retry");
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
-    // Counter strictly increases on SET_PWD retry (2 -> 3); scooter replies rxCtr=2,
-    // so AUTH resyncs to rxCtr + 1 = 3 (matching ProtocolNinebot.kt).
     assert_eq!(
         scooter.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 3)]
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 4)]
     );
 }
 
@@ -365,7 +378,6 @@ fn set_pwd_timeout_and_rejection_and_log_redaction() {
     use nbdt::crypto::bytes_to_hex;
     use nbdt::model::HandshakeEvent;
 
-    // 1. Timeout when scooter never responds to SET_PWD
     struct SilentSetPwd {
         inner: MockScooter,
     }
@@ -381,6 +393,7 @@ fn set_pwd_timeout_and_rejection_and_log_redaction() {
         async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
             self.inner.recv(timeout_ms).await
         }
+        fn drain_rx(&mut self) { self.inner.drain_rx(); }
         fn is_closed(&self) -> bool { false }
         fn now_ms(&self) -> i64 { self.inner.time_ms }
         async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
@@ -389,19 +402,16 @@ fn set_pwd_timeout_and_rejection_and_log_redaction() {
     let mut silent = SilentSetPwd { inner: MockScooter::new("1CGBF2620C0838", None) };
     let mut crypto = NbCrypto::new(FW_DATA);
     let cfg = HandshakeConfig {
-        set_pwd_deadline_ms: 6000,
-        set_pwd_retry_ms: 2000,
+        set_pwd_deadline_ms: 9000,
+        set_pwd_retry_ms: 3000,
         ..HandshakeConfig::default()
     };
     let err = block_on(handshake(&mut silent, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |_| {}))
         .expect_err("silent SET_PWD must time out");
     assert_eq!(err, HandshakeError::SetPwdTimeout);
-    // Retries at t=0 (ctr=2), t=2000 (ctr=3), t=4000 (ctr=4)
-    assert!(silent.inner.seen_counters.len() >= 3);
     let set_pwd_ctrs: Vec<u16> = silent.inner.seen_counters.iter().filter(|(p, _)| *p == "set_pwd").map(|(_, c)| *c).collect();
-    assert_eq!(set_pwd_ctrs[..3], [2, 3, 4]);
+    assert_eq!(&set_pwd_ctrs[..3], &[2, 3, 4]);
 
-    // 2. Explicit SET_PWD rejection (index=2)
     struct RejectSetPwd {
         inner: MockScooter,
     }
@@ -419,6 +429,7 @@ fn set_pwd_timeout_and_rejection_and_log_redaction() {
         async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
             self.inner.recv(timeout_ms).await
         }
+        fn drain_rx(&mut self) { self.inner.drain_rx(); }
         fn is_closed(&self) -> bool { false }
         fn now_ms(&self) -> i64 { self.inner.time_ms }
         async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
@@ -429,7 +440,6 @@ fn set_pwd_timeout_and_rejection_and_log_redaction() {
         .expect_err("index=2 must reject SET_PWD");
     assert_eq!(err2, HandshakeError::SetPwdRejected { index: 2 });
 
-    // 3. Secret redaction: neither logs nor frame events may leak auth or password hex
     let mut scooter = MockScooter::new("1CGBF2620C0838", None);
     let mut crypto3 = NbCrypto::new(FW_DATA);
     let mut events = Vec::new();
@@ -477,7 +487,6 @@ fn set_pwd_retries_keep_pacing_when_rc1_arrives() {
         }
         async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
             if let Some(pkt) = self.inner.rx_queue.pop_front() {
-                // Simulate rc=1 arriving 500ms after TX (leaving 1500ms before next retry)
                 self.inner.time_ms += 500;
                 Ok(pkt)
             } else {
@@ -485,6 +494,7 @@ fn set_pwd_retries_keep_pacing_when_rc1_arrives() {
                 Err(HandshakeError::Timeout("no reply".into()))
             }
         }
+        fn drain_rx(&mut self) { self.inner.drain_rx(); }
         fn is_closed(&self) -> bool { false }
         fn now_ms(&self) -> i64 { self.inner.time_ms }
         async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
@@ -497,25 +507,30 @@ fn set_pwd_retries_keep_pacing_when_rc1_arrives() {
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
     assert_eq!(
         spam.inner.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 3)]
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 5)]
     );
 }
 
 #[test]
-fn auth_resyncs_counter_to_set_pwd_rx_ctr_plus_one() {
-    // Reproduces the exact Max G3 18:50:27 -> 18:51:06 scenario:
-    // TX SET_PWD retries push txCtr to 5, scooter replies rc=0 index=1 with rxCtr=2.
-    // Matching ProtocolNinebot.kt, AUTH must go out at ctr=3 (rxCtr + 1), NOT ctr=6.
-    struct LaggedReplyCtr {
+fn auth_tries_rx_plus_one_then_tx_max_plus_one_with_password_key() {
+    // Reproduces the exact case where retries pushed tx_max to 5, scooter replied
+    // rxCtr=2, AND scooter's replay window tracked tx_max=5 (dropping ctr=3).
+    // The new dual-counter schedule tries (password, auth) at ctr=3 first, then
+    // immediately tries (password, auth) at ctr=6 (> tx_max) instead of falling
+    // through to the wrong `name+auth` key.
+    struct ReplayStrictScooter {
         inner: MockScooter,
         drops_left: usize,
+        highest_seen_ctr: u16,
     }
-    impl Transport for LaggedReplyCtr {
+    impl Transport for ReplayStrictScooter {
         async fn send(&mut self, data: &[u8]) -> Result<(), HandshakeError> {
+            let ctr = read_wire_counter(data).unwrap_or(0);
             if self.inner.phase == PeerPhase::PreComm {
                 self.inner.handle_tx(data);
             } else if self.inner.phase == PeerPhase::SetPwd {
-                self.inner.seen_counters.push(("set_pwd", read_wire_counter(data).unwrap_or(0)));
+                self.highest_seen_ctr = self.highest_seen_ctr.max(ctr);
+                self.inner.seen_counters.push(("set_pwd", ctr));
                 if self.drops_left > 0 {
                     self.drops_left -= 1;
                 } else {
@@ -523,35 +538,90 @@ fn auth_resyncs_counter_to_set_pwd_rx_ctr_plus_one() {
                     let (pt, rc) = self.inner.crypto.decrypt(data);
                     assert_eq!(rc, 0);
                     self.inner.password.copy_from_slice(&pt[7..23]);
-                    // Force scooter reply counter = 2 (matching real 18:51:06 capture)
+                    // Reply carries rxCtr=2 even though highest_seen_ctr=5.
                     self.inner.crypto.set_counter(1);
                     let ok = device_frame(0x04, CMD_SET_PWD, 0x01, &[]);
                     self.inner.rx_queue.push_back(self.inner.crypto.encrypt(&ok));
                     self.inner.phase = PeerPhase::Auth;
                 }
-            } else {
-                self.inner.handle_tx(data);
+            } else if self.inner.phase == PeerPhase::Auth {
+                self.inner.seen_counters.push(("auth", ctr));
+                if ctr <= self.highest_seen_ctr {
+                    // Replay guard drops ctr <= 5 silently.
+                    return Ok(());
+                }
+                self.inner.crypto.set_key(Some(&self.inner.password), Some(&self.inner.auth));
+                let (pt, rc) = self.inner.crypto.decrypt(data);
+                assert_eq!(rc, 0, "AUTH past tx_max must use (password, auth), not (name, auth)");
+                assert_eq!(pt[5], CMD_AUTH);
+                let ok = device_frame(0x04, CMD_AUTH, 0x01, &[]);
+                self.inner.rx_queue.push_back(self.inner.crypto.encrypt(&ok));
+                self.inner.phase = PeerPhase::Ready;
             }
             Ok(())
         }
         async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
             self.inner.recv(timeout_ms).await
         }
+        fn drain_rx(&mut self) { self.inner.drain_rx(); }
         fn is_closed(&self) -> bool { false }
         fn now_ms(&self) -> i64 { self.inner.time_ms }
         async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
     }
 
-    let mut lagged = LaggedReplyCtr {
+    let mut scooter = ReplayStrictScooter {
         inner: MockScooter::new("1CGBF2620C0838", None),
         drops_left: 3,
+        highest_seen_ctr: 1,
     };
     let mut crypto = NbCrypto::new(FW_DATA);
-    let hs = block_on(handshake(&mut lagged, &mut crypto, "1CGBF2620C0838", None, &HandshakeConfig::default(), &mut |_| {}))
-        .expect("handshake succeeds with resynced AUTH counter");
+    let hs = block_on(handshake(&mut scooter, &mut crypto, "1CGBF2620C0838", None, &HandshakeConfig::default(), &mut |_| {}))
+        .expect("handshake succeeds using tx_max+1 with password key");
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
     assert_eq!(
-        lagged.inner.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("set_pwd", 5), ("auth", 3)]
+        scooter.inner.seen_counters,
+        vec![
+            ("pre_comm", 0),
+            ("set_pwd", 2),
+            ("set_pwd", 3),
+            ("set_pwd", 4),
+            ("set_pwd", 5),
+            ("auth", 6),
+        ]
     );
+}
+
+#[test]
+fn pre_comm_falls_back_to_second_name_candidate_on_echo() {
+    let mut scooter = MockScooter::new("1CGBF2620C0838", None);
+    let mut crypto = NbCrypto::new(FW_DATA);
+    let names = vec!["Ninebot Max G3".to_string(), "1CGBF2620C0838".to_string()];
+    let hs = block_on(handshake_with_candidates(
+        &mut scooter,
+        &mut crypto,
+        &names,
+        None,
+        &HandshakeConfig::default(),
+        &mut |_| {},
+    ))
+    .expect("handshake recovers using advertised SN candidate");
+    assert_eq!(hs.bt_name, "1CGBF2620C0838");
+    assert_eq!(hs.sn_str, "1CGBF2620C0838");
+}
+
+#[test]
+fn pre_comm_falls_back_to_gen3_when_gen2_echoes() {
+    let mut scooter = MockScooter::new_gen("1CGBF2620C0838", None, ProtocolGen::Gen3);
+    let mut crypto = NbCrypto::new(FW_DATA);
+    let hs = block_on(handshake(
+        &mut scooter,
+        &mut crypto,
+        "1CGBF2620C0838",
+        None,
+        &HandshakeConfig::default(),
+        &mut |_| {},
+    ))
+    .expect("handshake recovers by probing Gen3");
+    assert_eq!(hs.gen, ProtocolGen::Gen3);
+    assert_eq!(hs.sn_str, "1CGBF2620C0838");
 }

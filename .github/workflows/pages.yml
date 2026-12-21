@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - beta
   workflow_dispatch:
 
 permissions:
@@ -72,7 +71,7 @@ jobs:
         run: |
           mkdir -p dist/pkg
           wasm-bindgen --target web --no-typescript --out-dir dist/pkg target/wasm32-unknown-unknown/release/nbdt.wasm
-          cp assets/index.html assets/style.css dist/
+          cp assets/index.html assets/style.css assets/nbdtools-logo.png assets/nbdtools-mark.png assets/scooter-g3.png assets/scooter-zt3.png assets/scooter-f3.png dist/
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
