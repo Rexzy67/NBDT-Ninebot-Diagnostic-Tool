@@ -96,6 +96,65 @@ def main() -> None:
         pw = nc.generate_password(auth, time_ms=t)
         vectors[f"genpw_{t}"] = {"auth": hx(auth), "time_ms": t, "pw": hx(pw)}
 
+    # --- Full handshake differential vectors (PRE_COMM -> SET_PWD -> AUTH + high ctr) ---
+    import nb_protocol as np_  # noqa: E402
+
+    bt = b"1CGBF2620C0838"
+    hs_auth = bytes.fromhex("094ced0384b7789c013623714d79038d")
+    hs_pwd = nc.generate_password(hs_auth, time_ms=1700000000000)
+
+    hc = nc.NbCrypto(ecb_input=nc.FW_DATA[:16])
+    hc.reset_sn()
+    hc.set_key(bt, nc.FW_DATA)
+    pre_pt = np_.build_pre_comm(gen=np_.ProtocolGen.GEN2)
+    pre_ct = hc.encrypt(pre_pt)
+
+    hc.set_auth_param(hs_auth)
+    hc.start_sn()
+    hc.set_key(bt, hs_auth)
+    sp_pt = np_.build_set_pwd(hs_pwd, gen=np_.ProtocolGen.GEN2)
+    sp_ct2 = hc.encrypt(sp_pt)
+    sp_ct3 = hc.encrypt(sp_pt)
+
+    srv = nc.NbCrypto(ecb_input=nc.FW_DATA[:16])
+    srv.set_auth_param(hs_auth)
+    srv.start_sn()
+    srv.set_key(bt, hs_auth)
+    sp_resp0_pt = bytes([0x5A, 0xA5, 0x00, 0x04, 0x3E, 0x5C, 0x00])
+    sp_resp1_pt = bytes([0x5A, 0xA5, 0x00, 0x04, 0x3E, 0x5C, 0x01])
+    sp_resp0_ct = srv.encrypt(sp_resp0_pt)
+    sp_resp1_ct = srv.encrypt(sp_resp1_pt)
+
+    hc.set_key(hs_pwd, hs_auth)
+    auth_pt = np_.build_auth(bt, gen=np_.ProtocolGen.GEN2)
+    auth_ct4 = hc.encrypt(auth_pt)
+
+    hi = nc.NbCrypto(ecb_input=nc.FW_DATA[:16])
+    hi.set_auth_param(hs_auth)
+    hi.set_key(hs_pwd, hs_auth)
+    hi.counter = 0x0136
+    hi_ct = hi.encrypt(auth_pt)
+
+    vectors["handshake_diff"] = {
+        "bt_name": bt.decode("ascii"),
+        "auth": hx(hs_auth),
+        "time_ms": 1700000000000,
+        "pwd": hx(hs_pwd),
+        "pre_pt": hx(pre_pt),
+        "pre_ct": hx(pre_ct),
+        "sp_pt": hx(sp_pt),
+        "sp_ct2": hx(sp_ct2),
+        "sp_ct3": hx(sp_ct3),
+        "sp_resp0_pt": hx(sp_resp0_pt),
+        "sp_resp0_ct": hx(sp_resp0_ct),
+        "sp_resp1_pt": hx(sp_resp1_pt),
+        "sp_resp1_ct": hx(sp_resp1_ct),
+        "auth_pt": hx(auth_pt),
+        "auth_ct4": hx(auth_ct4),
+        "hi_ctr_before": 0x0136,
+        "hi_ct": hx(hi_ct),
+    }
+
     out_path = os.path.join(_HERE, "vectors.json")
     with open(out_path, "w") as f:
         json.dump(vectors, f, indent=2)

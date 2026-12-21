@@ -103,5 +103,24 @@
     "auth": "000102030405060708090a0b0c0d0e0f",
     "time_ms": 1,
     "pw": "927735b7d6cb3db8d1a386fccbd2df59"
+  },
+  "handshake_diff": {
+    "bt_name": "1CGBF2620C0838",
+    "auth": "094ced0384b7789c013623714d79038d",
+    "time_ms": 1700000000000,
+    "pwd": "265275d876309545b8d0d94404adad82",
+    "pre_pt": "5aa5003e045b00",
+    "pre_ct": "5aa5009345ab7d000062ff0000",
+    "sp_pt": "5aa5103e045c00265275d876309545b8d0d94404adad82",
+    "sp_ct2": "5aa51030b044dbb5cdc1979f4a2500bf520c7b78e7818424737ac70002",
+    "sp_ct3": "5aa510929476cba7927e97d4322c3323472f200fa950d4ce7966c50003",
+    "sp_resp0_pt": "5aa500043e5c00",
+    "sp_resp0_ct": "5aa5000a8a44db00d189a80002",
+    "sp_resp1_pt": "5aa500043e5c01",
+    "sp_resp1_ct": "5aa500a8ae76ca8c918d5b0003",
+    "auth_pt": "5aa50e3e045d003143474246323632304330383338",
+    "auth_ct4": "5aa50e2a925bb670f3f8447165a72dbc35c940d715782e639f0004",
+    "hi_ctr_before": 310,
+    "hi_ct": "5aa50e4ed14f8b5738b6a86a2977a417a7d7149dee549b31b30137"
   }
 }

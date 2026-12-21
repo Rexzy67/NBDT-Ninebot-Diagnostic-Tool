@@ -358,3 +358,144 @@ fn set_pwd_retry_strictly_increments_counter() {
         vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 4)]
     );
 }
+
+#[test]
+fn set_pwd_timeout_and_rejection_and_log_redaction() {
+    use nbdt::crypto::bytes_to_hex;
+    use nbdt::model::HandshakeEvent;
+
+    // 1. Timeout when scooter never responds to SET_PWD
+    struct SilentSetPwd {
+        inner: MockScooter,
+    }
+    impl Transport for SilentSetPwd {
+        async fn send(&mut self, data: &[u8]) -> Result<(), HandshakeError> {
+            if self.inner.phase == PeerPhase::PreComm {
+                self.inner.handle_tx(data);
+            } else {
+                self.inner.seen_counters.push(("set_pwd", read_wire_counter(data).unwrap_or(0)));
+            }
+            Ok(())
+        }
+        async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
+            self.inner.recv(timeout_ms).await
+        }
+        fn is_closed(&self) -> bool { false }
+        fn now_ms(&self) -> i64 { self.inner.time_ms }
+        async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
+    }
+
+    let mut silent = SilentSetPwd { inner: MockScooter::new("1CGBF2620C0838", None) };
+    let mut crypto = NbCrypto::new(FW_DATA);
+    let cfg = HandshakeConfig {
+        set_pwd_deadline_ms: 6000,
+        set_pwd_retry_ms: 2000,
+        ..HandshakeConfig::default()
+    };
+    let err = block_on(handshake(&mut silent, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |_| {}))
+        .expect_err("silent SET_PWD must time out");
+    assert_eq!(err, HandshakeError::SetPwdTimeout);
+    // Retries at t=0 (ctr=2), t=2000 (ctr=3), t=4000 (ctr=4)
+    assert!(silent.inner.seen_counters.len() >= 3);
+    let set_pwd_ctrs: Vec<u16> = silent.inner.seen_counters.iter().filter(|(p, _)| *p == "set_pwd").map(|(_, c)| *c).collect();
+    assert_eq!(set_pwd_ctrs[..3], [2, 3, 4]);
+
+    // 2. Explicit SET_PWD rejection (index=2)
+    struct RejectSetPwd {
+        inner: MockScooter,
+    }
+    impl Transport for RejectSetPwd {
+        async fn send(&mut self, data: &[u8]) -> Result<(), HandshakeError> {
+            if self.inner.phase == PeerPhase::PreComm {
+                self.inner.handle_tx(data);
+            } else {
+                self.inner.crypto.set_key(Some(&self.inner.bt_name), Some(&self.inner.auth));
+                let reject = device_frame(0x04, CMD_SET_PWD, 0x02, &[]);
+                self.inner.rx_queue.push_back(self.inner.crypto.encrypt(&reject));
+            }
+            Ok(())
+        }
+        async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
+            self.inner.recv(timeout_ms).await
+        }
+        fn is_closed(&self) -> bool { false }
+        fn now_ms(&self) -> i64 { self.inner.time_ms }
+        async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
+    }
+    let mut rejecter = RejectSetPwd { inner: MockScooter::new("1CGBF2620C0838", None) };
+    let mut crypto2 = NbCrypto::new(FW_DATA);
+    let err2 = block_on(handshake(&mut rejecter, &mut crypto2, "1CGBF2620C0838", None, &HandshakeConfig::default(), &mut |_| {}))
+        .expect_err("index=2 must reject SET_PWD");
+    assert_eq!(err2, HandshakeError::SetPwdRejected { index: 2 });
+
+    // 3. Secret redaction: neither logs nor frame events may leak auth or password hex
+    let mut scooter = MockScooter::new("1CGBF2620C0838", None);
+    let mut crypto3 = NbCrypto::new(FW_DATA);
+    let mut events = Vec::new();
+    let hs = block_on(handshake(&mut scooter, &mut crypto3, "1CGBF2620C0838", None, &HandshakeConfig::default(), &mut |ev| {
+        events.push(ev);
+    }))
+    .expect("handshake ok");
+    let auth_hex = bytes_to_hex(&hs.auth);
+    let pwd_hex = bytes_to_hex(&hs.password);
+    for ev in &events {
+        match ev {
+            HandshakeEvent::Log { msg, .. } => {
+                let lower = msg.to_ascii_lowercase();
+                assert!(!lower.contains(&auth_hex), "log leaked auth challenge: {msg}");
+                assert!(!lower.contains(&pwd_hex), "log leaked password: {msg}");
+            }
+            HandshakeEvent::Frame { hex, .. } => {
+                let compact: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase();
+                assert!(!compact.contains(&auth_hex), "frame leaked auth challenge: {hex}");
+                assert!(!compact.contains(&pwd_hex), "frame leaked password: {hex}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn set_pwd_retries_keep_pacing_when_rc1_arrives() {
+    struct SpamRc1 {
+        inner: MockScooter,
+        rc1_left: usize,
+    }
+    impl Transport for SpamRc1 {
+        async fn send(&mut self, data: &[u8]) -> Result<(), HandshakeError> {
+            if self.inner.phase == PeerPhase::PreComm {
+                self.inner.handle_tx(data);
+            } else if self.rc1_left > 0 {
+                self.rc1_left -= 1;
+                self.inner.seen_counters.push(("set_pwd", read_wire_counter(data).unwrap_or(0)));
+                self.inner.rx_queue.push_back(hex_to_bytes("5AA500B48A5B1FD65B77770002").unwrap());
+            } else {
+                self.inner.handle_tx(data);
+            }
+            Ok(())
+        }
+        async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
+            if let Some(pkt) = self.inner.rx_queue.pop_front() {
+                // Simulate rc=1 arriving 500ms after TX (leaving 1500ms before next retry)
+                self.inner.time_ms += 500;
+                Ok(pkt)
+            } else {
+                self.inner.time_ms += timeout_ms as i64;
+                Err(HandshakeError::Timeout("no reply".into()))
+            }
+        }
+        fn is_closed(&self) -> bool { false }
+        fn now_ms(&self) -> i64 { self.inner.time_ms }
+        async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
+    }
+
+    let mut spam = SpamRc1 { inner: MockScooter::new("1CGBF2620C0838", None), rc1_left: 2 };
+    let mut crypto = NbCrypto::new(FW_DATA);
+    let hs = block_on(handshake(&mut spam, &mut crypto, "1CGBF2620C0838", None, &HandshakeConfig::default(), &mut |_| {}))
+        .expect("handshake recovers after rc=1 frames");
+    assert_eq!(hs.sn_str, "1CGBF2620C0838");
+    assert_eq!(
+        spam.inner.seen_counters,
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 5)]
+    );
+}

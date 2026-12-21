@@ -133,3 +133,86 @@ fn crypto_matches_python_reference_vectors() {
         );
     }
 }
+
+#[test]
+fn handshake_diff_matches_python_reference() {
+    use nbdt::protocol::{build_auth, build_pre_comm, build_set_pwd, ProtocolGen};
+
+    let v = load_vectors();
+    let d = &v["handshake_diff"];
+    let bt_name = d["bt_name"].as_str().unwrap().as_bytes();
+    let auth = hx(d["auth"].as_str().unwrap());
+    let time_ms = d["time_ms"].as_i64().unwrap();
+    let pwd = generate_password(&auth, time_ms);
+    assert_eq!(bytes_to_hex(&pwd), d["pwd"].as_str().unwrap());
+
+    // PRE_COMM (non-SN, ctr=0)
+    let mut c = NbCrypto::new(FW_DATA);
+    c.reset_sn();
+    c.set_key(Some(bt_name), Some(&FW_DATA));
+    let pre_pt = build_pre_comm(0x04, ProtocolGen::Gen2);
+    assert_eq!(bytes_to_hex(&pre_pt), d["pre_pt"].as_str().unwrap());
+    let pre_ct = c.encrypt(&pre_pt);
+    assert_eq!(bytes_to_hex(&pre_ct), d["pre_ct"].as_str().unwrap());
+    assert_eq!(c.counter(), 0);
+
+    // SET_PWD (SN mode, multi-block 23B -> 29B, ctr=2 then ctr=3)
+    c.set_auth_param(&auth);
+    c.start_sn();
+    assert_eq!(c.counter(), 1);
+    c.set_key(Some(bt_name), Some(&auth));
+    let sp_pt = build_set_pwd(0x04, &pwd, ProtocolGen::Gen2);
+    assert_eq!(sp_pt.len(), 23);
+    assert_eq!(bytes_to_hex(&sp_pt), d["sp_pt"].as_str().unwrap());
+    let sp_ct2 = c.encrypt(&sp_pt);
+    assert_eq!(c.counter(), 2);
+    assert_eq!(sp_ct2.len(), 29);
+    assert_eq!(bytes_to_hex(&sp_ct2), d["sp_ct2"].as_str().unwrap());
+    let sp_ct3 = c.encrypt(&sp_pt);
+    assert_eq!(c.counter(), 3);
+    assert_eq!(bytes_to_hex(&sp_ct3), d["sp_ct3"].as_str().unwrap());
+
+    // Decrypt Python-generated SET_PWD responses (index=0 ctr=2, index=1 ctr=3)
+    let (r0_pt, r0_rc) = c.decrypt(&hx(d["sp_resp0_ct"].as_str().unwrap()));
+    assert_eq!(r0_rc, 0);
+    assert_eq!(bytes_to_hex(&r0_pt), d["sp_resp0_pt"].as_str().unwrap());
+    let r1_ct = hx(d["sp_resp1_ct"].as_str().unwrap());
+    let (r1_pt, r1_rc) = c.decrypt(&r1_ct);
+    assert_eq!(r1_rc, 0);
+    assert_eq!(bytes_to_hex(&r1_pt), d["sp_resp1_pt"].as_str().unwrap());
+
+    // Tampered payload, tag, counter, and wrong key must ALL fail MAC validation (rc == 1)
+    let mut bad_body = r1_ct.clone();
+    bad_body[4] ^= 0x01;
+    assert_eq!(c.decrypt(&bad_body).1, 1);
+    let mut bad_tag = r1_ct.clone();
+    let tag_pos = bad_tag.len() - 3;
+    bad_tag[tag_pos] ^= 0x80;
+    assert_eq!(c.decrypt(&bad_tag).1, 1);
+    let mut bad_ctr = r1_ct.clone();
+    let ctr_pos = bad_ctr.len() - 1;
+    bad_ctr[ctr_pos] ^= 0x01;
+    assert_eq!(c.decrypt(&bad_ctr).1, 1);
+    let mut wrong_key = c.clone();
+    wrong_key.set_key(Some(&pwd), Some(&auth));
+    assert_eq!(wrong_key.decrypt(&r1_ct).1, 1);
+
+    // AUTH (SN mode, multi-block 21B -> 27B, ctr=4)
+    c.set_key(Some(&pwd), Some(&auth));
+    let auth_pt = build_auth(0x04, bt_name, ProtocolGen::Gen2);
+    assert_eq!(auth_pt.len(), 21);
+    assert_eq!(bytes_to_hex(&auth_pt), d["auth_pt"].as_str().unwrap());
+    let auth_ct4 = c.encrypt(&auth_pt);
+    assert_eq!(c.counter(), 4);
+    assert_eq!(auth_ct4.len(), 27);
+    assert_eq!(bytes_to_hex(&auth_ct4), d["auth_ct4"].as_str().unwrap());
+
+    // High counter > 255 (e.g. 0x0136 -> 0x0137 matching btsnoop_hci.log)
+    let mut hi = NbCrypto::new(FW_DATA);
+    hi.set_auth_param(&auth);
+    hi.set_key(Some(&pwd), Some(&auth));
+    hi.set_counter(d["hi_ctr_before"].as_u64().unwrap() as u32);
+    let hi_ct = hi.encrypt(&auth_pt);
+    assert_eq!(hi.counter(), 0x0137);
+    assert_eq!(bytes_to_hex(&hi_ct), d["hi_ct"].as_str().unwrap());
+}

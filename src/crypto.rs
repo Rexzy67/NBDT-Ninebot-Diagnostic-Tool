@@ -479,6 +479,10 @@ impl NbCrypto {
         self.counter
     }
 
+    pub fn set_counter(&mut self, counter: u32) {
+        self.counter = counter;
+    }
+
     fn aes_key(&self) -> [u8; 16] {
         let k1 = self.key1.as_deref().unwrap_or(&[]);
         derive_key(k1, self.key2.as_deref())

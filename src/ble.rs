@@ -325,6 +325,10 @@ impl RxState {
         if self.closed {
             return;
         }
+        self.emit(HandshakeEvent::Log {
+            level: LogLevel::Info,
+            msg: format!("BLE NOTIFY received ({}B)", data.len()),
+        });
         self.emit(HandshakeEvent::Frame {
             dir: "NOTIFY",
             label: "RAW",
@@ -413,18 +417,19 @@ impl WebBleTransport {
             .unchecked_into();
 
         // Prefer Nordic UART first (verified on Max G3 1CGBF2620C0838), fall back to Ninebot Custom.
-        let (service_label, write_char, notify_char) = if let Some((w, n)) =
-            get_service_chars(&server, NORDIC_SERVICE, NORDIC_WRITE, NORDIC_NOTIFY).await
-        {
-            ("Nordic UART", w, n)
-        } else if let Some((w, n)) =
-            get_service_chars(&server, NB_SERVICE, NB_WRITE, NB_NOTIFY).await
-        {
-            ("Ninebot Custom", w, n)
-        } else {
-            server.disconnect();
-            return Err("No compatible Ninebot BLE service found on this device.".into());
-        };
+        let (service_label, svc_uuid, write_uuid, notify_uuid, write_char, notify_char) =
+            if let Some((w, n)) =
+                get_service_chars(&server, NORDIC_SERVICE, NORDIC_WRITE, NORDIC_NOTIFY).await
+            {
+                ("Nordic UART", NORDIC_SERVICE, NORDIC_WRITE, NORDIC_NOTIFY, w, n)
+            } else if let Some((w, n)) =
+                get_service_chars(&server, NB_SERVICE, NB_WRITE, NB_NOTIFY).await
+            {
+                ("Ninebot Custom", NB_SERVICE, NB_WRITE, NB_NOTIFY, w, n)
+            } else {
+                server.disconnect();
+                return Err("No compatible Ninebot BLE service found on this device.".into());
+            };
 
         let props = write_char.properties();
         let can_write = props.write();
@@ -440,7 +445,9 @@ impl WebBleTransport {
 
         on_event.borrow_mut()(HandshakeEvent::Log {
             level: LogLevel::Info,
-            msg: format!("Using {service_label} ({write_mode_label}, fragment={fragment_size}B)"),
+            msg: format!(
+                "GATT {service_label}: svc={svc_uuid} write={write_uuid} [w={can_write},wnr={can_write_nr}] notify={notify_uuid} mode={write_mode_label} frag={fragment_size}B"
+            ),
         });
 
         let rx = Rc::new(RefCell::new(RxState {
@@ -477,17 +484,31 @@ impl WebBleTransport {
             on_disconnect();
         });
 
+        // Attach listeners BEFORE enabling notifications so no immediate notification is dropped.
         let _ = device.add_event_listener_with_callback(
             "gattserverdisconnected",
             disconnect_cb.as_ref().unchecked_ref(),
         );
-        JsFuture::from(notify_char.start_notifications())
-            .await
-            .map_err(|e| format!("Could not enable notifications: {}", js_err_string(&e)))?;
         let _ = notify_char.add_event_listener_with_callback(
             "characteristicvaluechanged",
             notify_cb.as_ref().unchecked_ref(),
         );
+        if let Err(e) = JsFuture::from(notify_char.start_notifications()).await {
+            let _ = notify_char.remove_event_listener_with_callback(
+                "characteristicvaluechanged",
+                notify_cb.as_ref().unchecked_ref(),
+            );
+            let _ = device.remove_event_listener_with_callback(
+                "gattserverdisconnected",
+                disconnect_cb.as_ref().unchecked_ref(),
+            );
+            server.disconnect();
+            return Err(format!("Could not enable notifications: {}", js_err_string(&e)));
+        }
+        on_event.borrow_mut()(HandshakeEvent::Log {
+            level: LogLevel::Info,
+            msg: format!("Notifications enabled on {notify_uuid}"),
+        });
 
         let adv_name = device.name();
         let gatt_name = read_gatt_device_name(&server).await;
@@ -554,6 +575,7 @@ impl Transport for WebBleTransport {
         }
         let fs = self.fragment_size.max(20);
         let chunks: Vec<&[u8]> = data.chunks(fs).collect();
+        let total = chunks.len();
         for (idx, chunk) in chunks.iter().enumerate() {
             if self.is_closed() {
                 return Err(HandshakeError::Disconnected("transport closed".into()));
@@ -564,13 +586,35 @@ impl Transport for WebBleTransport {
             } else {
                 self.write_char.write_value_with_response(&arr)
             }
-            .map_err(|e| HandshakeError::Transport(js_err_string(&e)))?;
-            JsFuture::from(p)
-                .await
-                .map_err(|e| HandshakeError::Transport(js_err_string(&e)))?;
-            if idx + 1 < chunks.len() {
+            .map_err(|e| {
+                let msg = js_err_string(&e);
+                if let Ok(st) = self.rx.try_borrow() {
+                    st.emit(HandshakeEvent::Log {
+                        level: LogLevel::Error,
+                        msg: format!("GATT write init failed chunk {}/{total} ({}B): {msg}", idx + 1, chunk.len()),
+                    });
+                }
+                HandshakeError::Transport(msg)
+            })?;
+            JsFuture::from(p).await.map_err(|e| {
+                let msg = js_err_string(&e);
+                if let Ok(st) = self.rx.try_borrow() {
+                    st.emit(HandshakeEvent::Log {
+                        level: LogLevel::Error,
+                        msg: format!("GATT write failed chunk {}/{total} ({}B): {msg}", idx + 1, chunk.len()),
+                    });
+                }
+                HandshakeError::Transport(msg)
+            })?;
+            if idx + 1 < total {
                 sleep_ms(10).await;
             }
+        }
+        if let Ok(st) = self.rx.try_borrow() {
+            st.emit(HandshakeEvent::Log {
+                level: LogLevel::Info,
+                msg: format!("GATT write ok ({}B in {total} chunk(s), {})", data.len(), self.write_mode_label),
+            });
         }
         Ok(())
     }
