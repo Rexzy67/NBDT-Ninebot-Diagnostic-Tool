@@ -7,8 +7,11 @@
   <meta name="theme-color" content="#0b0b0c" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <link rel="icon" type="image/png" href="./nbdtools-mark.png" />
-  <title>NBDT — Ninebot Diagnostic Tool</title>
-  <link rel="stylesheet" href="./style.css?v=20261221beta7" />
+  <title>NBDT - Connect</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./style.css?v=20261221beta11" />
 </head>
 <body>
   <div id="app">
@@ -18,7 +21,7 @@
           <div class="brand">
             <img class="brand-logo" src="./nbdtools-logo.png" alt="NBDTools" height="24" />
             <span class="brand-divider" aria-hidden="true"></span>
-            <span class="brand-long">Ninebot Diagnostic Tool</span>
+            <span class="brand-long">Ninebot Diagnostic Tools</span>
           </div>
         </div>
       </header>
@@ -34,7 +37,7 @@
     </div>
   </div>
   <script type="module">
-    import init from "./pkg/nbdt.js?v=20261221beta7";
+    import init from "./pkg/nbdt.js?v=20261221beta11";
     init().catch((err) => {
       const app = document.getElementById("app");
       if (app) {

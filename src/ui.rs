@@ -27,7 +27,8 @@ use crate::handshake::{
     handshake_with_candidates, read_dashboard, HandshakeConfig, HandshakeError,
 };
 use crate::model::{
-    DashboardData, HandshakeEvent, LogLevel, Prefs, SessionRecord, WriteMode,
+    DashboardData, FirmwareVersions, HandshakeEvent, LogLevel, Prefs, ScooterIdentification,
+    SessionRecord, Telemetry, WriteMode,
 };
 use crate::protocol::{fmt_version, gear_mode_label, ProtocolGen};
 use crate::storage::{
@@ -35,10 +36,47 @@ use crate::storage::{
 };
 use crate::BUILD_VERSION;
 
+const WIKI_URL: &str = "https://github.com/Rexzy67/NBDT-Ninebot-Diagnostic-Tool-/wiki";
+const REPO_URL: &str = "https://github.com/Rexzy67/NBDT-Ninebot-Diagnostic-Tool-";
+const DISCORD_URL: &str = "https://discord.gg/dQTxxHCexX";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DashTab {
+    Overview,
+    Toolkit,
+    Flash,
+    Dashboard,
+}
+
+impl DashTab {
+    fn topbar_title(self) -> &'static str {
+        match self {
+            DashTab::Overview => "Scooter Overview",
+            DashTab::Toolkit => "Toolkit",
+            DashTab::Flash => "Firmware Flash",
+            DashTab::Dashboard => "Live Dashboard",
+        }
+    }
+
+    fn page_title(self, is_demo: bool) -> &'static str {
+        match (self, is_demo) {
+            (DashTab::Overview, true) => "NBDT - Overview (Demo)",
+            (DashTab::Overview, false) => "NBDT - Overview",
+            (DashTab::Toolkit, true) => "NBDT - Toolkit (Demo)",
+            (DashTab::Toolkit, false) => "NBDT - Toolkit",
+            (DashTab::Flash, true) => "NBDT - Flash (Demo)",
+            (DashTab::Flash, false) => "NBDT - Flash",
+            (DashTab::Dashboard, true) => "NBDT - Dashboard (Demo)",
+            (DashTab::Dashboard, false) => "NBDT - Dashboard",
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Screen {
     Home,
-    Guides,
+    Privacy,
+    Licenses,
     Busy {
         step: String,
         detail: Option<String>,
@@ -46,7 +84,53 @@ enum Screen {
         waiting_confirm: bool,
         progress: Option<(usize, usize)>,
     },
-    Dashboard(DashboardData),
+    Dashboard {
+        data: DashboardData,
+        is_demo: bool,
+    },
+}
+
+fn demo_dashboard_data() -> DashboardData {
+    let model = match_model_by_sn("1CGBDEMO00001");
+    DashboardData {
+        bt_name: "1CGBDEMO00001".into(),
+        ident: ScooterIdentification {
+            serial_number: "1CGBDEMO00001".into(),
+            vcu_part_number: Some("VCU-G3-DE-DEMO".into()),
+            mcu_part_number: Some("MCU-G3-DEMO-01".into()),
+            battery_serial: Some("BAT1DEMO000042".into()),
+            model,
+            versions: FirmwareVersions {
+                vcu: Some(0x0218),
+                mcu: Some(0x0160),
+                display: Some(0x0152),
+                ble: Some(0x0045),
+                bms1: Some(0x0134),
+                bms2: Some(0x0000),
+            },
+        },
+        telemetry: Telemetry {
+            battery_pct: Some(84),
+            bms_soc_pct: Some(83),
+            voltage_v: Some(51.40),
+            current_a: Some(-0.85),
+            power_w: Some(-44),
+            bms_cycles: Some(14),
+            time_to_full_min: Some(65535),
+            speed_kmh: Some(0.0),
+            speed_limit_kmh: Some(20),
+            rated_speed_kmh: Some(20),
+            range_km: Some(41.5),
+            odometer_km: Some(186.42),
+            trip_km: Some(6.80),
+            trip_time_s: Some(1345),
+            body_temp_c: Some(24.5),
+            gear_mode: Some(3),
+            error_code: Some(0),
+            warn_code: Some(0),
+            status_flags: Some(0x0B41),
+        },
+    }
 }
 
 struct ActiveConn {
@@ -59,6 +143,7 @@ struct ActiveConn {
 
 struct AppState {
     screen: Screen,
+    dash_tab: DashTab,
     error: Option<String>,
     logs: Vec<(String, LogLevel, String)>,
     frames: Vec<(String, &'static str, &'static str, usize, Option<u8>, String)>,
@@ -71,12 +156,14 @@ struct AppState {
     active_gatt: Option<BluetoothRemoteGattServer>,
     busy_op: bool,
     diagnostics_open: bool,
+    hw_details_open: bool,
 }
 
 impl AppState {
     fn new() -> Self {
         Self {
             screen: Screen::Home,
+            dash_tab: DashTab::Overview,
             error: None,
             logs: Vec::new(),
             frames: Vec::new(),
@@ -89,6 +176,7 @@ impl AppState {
             active_gatt: None,
             busy_op: false,
             diagnostics_open: false,
+            hw_details_open: false,
         }
     }
 
@@ -217,6 +305,68 @@ const SVG_REFRESH: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" st
 const SVG_ARROW_RIGHT: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"#;
 const SVG_POWER: &str = r#"<svg class="ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>"#;
 const SVG_LINK: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>"#;
+const SVG_KEY: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.3-9.3"/><path d="m17 6 3 3"/><path d="m14.5 8.5 2 2"/></svg>"#;
+const SVG_GRID: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>"#;
+const SVG_WRENCH: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>"#;
+const SVG_BOLT: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"#;
+const SVG_GAUGE: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>"#;
+const SVG_LOGOUT: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>"#;
+const SVG_GEAR: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#;
+const SVG_FLASK: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2v7.31L4.88 18.2A2 2 0 0 0 6.6 21h10.8a2 2 0 0 0 1.72-2.8L14 9.31V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></svg>"#;
+
+fn screen_title(screen: &Screen, dash_tab: DashTab) -> &'static str {
+    match screen {
+        Screen::Home => "NBDT - Connect",
+        Screen::Privacy => "NBDT - Privacy Policy",
+        Screen::Licenses => "NBDT - Open Source Licenses",
+        Screen::Busy { .. } => "NBDT - Connecting",
+        Screen::Dashboard { is_demo, .. } => dash_tab.page_title(*is_demo),
+    }
+}
+
+fn switch_dash_tab(root: &Element, state: &Rc<RefCell<AppState>>, next: DashTab) {
+    if state.borrow().dash_tab == next {
+        return;
+    }
+    if let Some(view) = doc().query_selector(".page-view").ok().flatten() {
+        let _ = view.class_list().add_1("fade-out");
+        let r = root.clone();
+        let st_rc = Rc::clone(state);
+        spawn_local(async move {
+            crate::ble::sleep_ms(115).await;
+            st_rc.borrow_mut().dash_tab = next;
+            render(&r, &st_rc);
+        });
+    } else {
+        state.borrow_mut().dash_tab = next;
+        render(root, state);
+    }
+}
+
+fn navigate(root: &Element, state: &Rc<RefCell<AppState>>, next: Screen) {
+    if let Some(view) = doc().query_selector(".page-view").ok().flatten() {
+        let _ = view.class_list().add_1("fade-out");
+        let r = root.clone();
+        let st_rc = Rc::clone(state);
+        spawn_local(async move {
+            crate::ble::sleep_ms(115).await;
+            st_rc.borrow_mut().screen = next;
+            render(&r, &st_rc);
+        });
+    } else {
+        state.borrow_mut().screen = next;
+        render(root, state);
+    }
+}
+
+fn ext_link(label: &str, href: &str, class: &str) -> Element {
+    let a = el("a", class);
+    let _ = a.set_attribute("href", href);
+    let _ = a.set_attribute("target", "_blank");
+    let _ = a.set_attribute("rel", "noopener noreferrer");
+    a.set_text_content(Some(label));
+    a
+}
 
 fn parse_manual_password(raw: &str) -> Result<Option<[u8; 16]>, String> {
     let trimmed = raw.trim();
@@ -628,7 +778,7 @@ async fn connect_with_device(
             st.busy_op = false;
             st.error = None;
             st.push_log(LogLevel::Ok, "Dashboard ready.".into());
-            st.screen = Screen::Dashboard(data);
+            st.screen = Screen::Dashboard { data, is_demo: false };
         }
         Err(e) => {
             let msg = e.to_string();
@@ -685,7 +835,7 @@ fn start_refresh_flow(root: Element, state: Rc<RefCell<AppState>>) {
         match res {
             Ok(data) => {
                 st.conn = Some(conn);
-                st.screen = Screen::Dashboard(data);
+                st.screen = Screen::Dashboard { data, is_demo: false };
                 st.push_log(LogLevel::Ok, "Dashboard refreshed.".into());
             }
             Err(e) => {
@@ -716,6 +866,7 @@ fn disconnect_now(root: &Element, state: &Rc<RefCell<AppState>>) {
     }
     st.busy_op = false;
     st.error = None;
+    st.dash_tab = DashTab::Overview;
     st.screen = Screen::Home;
     st.push_log(LogLevel::Info, "Disconnected.".into());
     drop(st);
@@ -821,48 +972,38 @@ fn handle_event(root: &Element, state: &Rc<RefCell<AppState>>, ev: HandshakeEven
 fn render(root: &Element, state: &Rc<RefCell<AppState>>) {
     root.set_inner_html("");
 
+    let (screen, dash_tab, error, diagnostics_open) = {
+        let st = state.borrow();
+        (
+            st.screen.clone(),
+            st.dash_tab,
+            st.error.clone(),
+            st.diagnostics_open,
+        )
+    };
+    doc().set_title(screen_title(&screen, dash_tab));
+
+    if let Screen::Dashboard { data, is_demo } = screen {
+        append(
+            root,
+            &render_dashboard_shell(root, state, &data, is_demo, dash_tab, diagnostics_open, error),
+        );
+        return;
+    }
+
     let page = el("div", "page");
     append(&page, &render_header(root, state));
 
     let main = el("main", "main-wrap");
-    let (screen, error, diagnostics_open) = {
-        let st = state.borrow();
-        (st.screen.clone(), st.error.clone(), st.diagnostics_open)
-    };
-
+    let view = el("div", "page-view");
     if let Some(err) = error {
-        let box_el = el("div", "banner error");
-        let head = el("div", "banner-head");
-        append(&head, &text_el("strong", "", "Connection failed"));
-        append(&box_el, &head);
-        append(&box_el, &text_el("div", "banner-body", &err));
-
-        let actions = el("div", "banner-actions");
-        let d_root = root.clone();
-        let d_state = Rc::clone(state);
-        append(
-            &actions,
-            &button("Open diagnostics", "btn-text", move || {
-                d_state.borrow_mut().diagnostics_open = true;
-                render(&d_root, &d_state);
-            }),
-        );
-        let x_root = root.clone();
-        let x_state = Rc::clone(state);
-        append(
-            &actions,
-            &button("Dismiss", "btn-text", move || {
-                x_state.borrow_mut().error = None;
-                render(&x_root, &x_state);
-            }),
-        );
-        append(&box_el, &actions);
-        append(&main, &box_el);
+        append(&view, &render_error_banner(root, state, &err));
     }
 
     match screen {
-        Screen::Home => append(&main, &render_connect_screen(root, state)),
-        Screen::Guides => append(&main, &render_guides_screen(root, state)),
+        Screen::Home => append(&view, &render_connect_screen(root, state)),
+        Screen::Privacy => append(&view, &render_privacy_screen(root, state)),
+        Screen::Licenses => append(&view, &render_licenses_screen(root, state)),
         Screen::Busy {
             step,
             detail,
@@ -871,7 +1012,7 @@ fn render(root: &Element, state: &Rc<RefCell<AppState>>) {
             progress,
         } => {
             append(
-                &main,
+                &view,
                 &render_busy_screen(
                     root,
                     state,
@@ -883,8 +1024,10 @@ fn render(root: &Element, state: &Rc<RefCell<AppState>>) {
                 ),
             );
         }
-        Screen::Dashboard(data) => append(&main, &render_dashboard(root, state, &data)),
+        Screen::Dashboard { .. } => unreachable!(),
     }
+
+    append(&main, &view);
 
     if diagnostics_open {
         append(&main, &render_diagnostics_panel(root, state));
@@ -893,6 +1036,36 @@ fn render(root: &Element, state: &Rc<RefCell<AppState>>) {
     append(&page, &main);
     append(&page, &render_footer(root, state));
     append(root, &page);
+}
+
+fn render_error_banner(root: &Element, state: &Rc<RefCell<AppState>>, err: &str) -> Element {
+    let box_el = el("div", "banner error");
+    let head = el("div", "banner-head");
+    append(&head, &text_el("strong", "", "Connection failed"));
+    append(&box_el, &head);
+    append(&box_el, &text_el("div", "banner-body", err));
+
+    let actions = el("div", "banner-actions");
+    let d_root = root.clone();
+    let d_state = Rc::clone(state);
+    append(
+        &actions,
+        &button("Open diagnostics", "btn-text", move || {
+            d_state.borrow_mut().diagnostics_open = true;
+            render(&d_root, &d_state);
+        }),
+    );
+    let x_root = root.clone();
+    let x_state = Rc::clone(state);
+    append(
+        &actions,
+        &button("Dismiss", "btn-text", move || {
+            x_state.borrow_mut().error = None;
+            render(&x_root, &x_state);
+        }),
+    );
+    append(&box_el, &actions);
+    box_el
 }
 
 fn render_header(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
@@ -909,13 +1082,13 @@ fn render_header(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     let _ = logo.set_attribute("height", "24");
     append(&brand, &logo);
     append(&brand, &el("span", "brand-divider"));
-    append(&brand, &text_el("span", "brand-long", "Ninebot Diagnostic Tool"));
+    append(&brand, &text_el("span", "brand-long", "Ninebot Diagnostic Tools"));
     let brand_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-        let mut st = brand_state.borrow_mut();
-        if !matches!(st.screen, Screen::Dashboard(_) | Screen::Busy { .. }) {
-            st.screen = Screen::Home;
-            drop(st);
-            render(&brand_root, &brand_state);
+        if !matches!(
+            brand_state.borrow().screen,
+            Screen::Dashboard { .. } | Screen::Busy { .. } | Screen::Home
+        ) {
+            navigate(&brand_root, &brand_state, Screen::Home);
         }
     });
     let _ = brand.add_event_listener_with_callback("click", brand_cb.as_ref().unchecked_ref());
@@ -923,59 +1096,55 @@ fn render_header(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     append(&inner, &brand);
 
     let actions = el("div", "header-actions");
-    let (is_dash, is_guides, busy) = {
+    let (is_dash, is_demo, busy) = {
         let st = state.borrow();
-        (
-            matches!(st.screen, Screen::Dashboard(_)),
-            matches!(st.screen, Screen::Guides),
-            st.busy_op,
-        )
+        match &st.screen {
+            Screen::Dashboard { is_demo, .. } => (true, *is_demo, st.busy_op),
+            _ => (false, false, st.busy_op),
+        }
     };
 
     if is_dash {
-        let r_root = root.clone();
-        let r_state = Rc::clone(state);
-        let refresh_btn = button(if busy { "Reading…" } else { "Refresh" }, "btn btn-sm", move || {
-            start_refresh_flow(r_root.clone(), Rc::clone(&r_state));
-        });
-        if busy {
-            refresh_btn.set_disabled(true);
-        }
-        let d_root = root.clone();
-        let d_state = Rc::clone(state);
-        let disc_btn = button("Disconnect", "btn btn-sm btn-ghost", move || {
-            disconnect_now(&d_root, &d_state);
-        });
-        append(&actions, &refresh_btn);
-        append(&actions, &disc_btn);
-    } else {
-        let g_root = root.clone();
-        let g_state = Rc::clone(state);
-        let guide_btn: HtmlButtonElement = el(
-            "button",
-            if is_guides { "header-link active" } else { "header-link" },
-        )
-        .dyn_into()
-        .expect("button");
-        guide_btn.set_type("button");
-        append(&guide_btn, &svg_el("", SVG_HELP));
-        append(&guide_btn, &text_el("span", "header-link-label", "Troubleshooting & Guides"));
-        let g_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-            let mut st = g_state.borrow_mut();
-            if matches!(st.screen, Screen::Busy { .. }) {
-                return;
+        if is_demo {
+            let e_root = root.clone();
+            let e_state = Rc::clone(state);
+            append(&actions, &text_el("span", "demo-tag", "DEMO"));
+            append(
+                &actions,
+                &button("Exit demo", "btn btn-sm btn-ghost", move || {
+                    navigate(&e_root, &e_state, Screen::Home);
+                }),
+            );
+        } else {
+            let r_root = root.clone();
+            let r_state = Rc::clone(state);
+            let refresh_btn = button(
+                if busy { "Reading…" } else { "Refresh" },
+                "btn btn-sm",
+                move || {
+                    start_refresh_flow(r_root.clone(), Rc::clone(&r_state));
+                },
+            );
+            if busy {
+                refresh_btn.set_disabled(true);
             }
-            st.screen = if matches!(st.screen, Screen::Guides) {
-                Screen::Home
-            } else {
-                Screen::Guides
-            };
-            drop(st);
-            render(&g_root, &g_state);
-        });
-        let _ = guide_btn.add_event_listener_with_callback("click", g_cb.as_ref().unchecked_ref());
-        g_cb.forget();
-        append(&actions, &guide_btn);
+            let d_root = root.clone();
+            let d_state = Rc::clone(state);
+            let disc_btn = button("Disconnect", "btn btn-sm btn-ghost", move || {
+                disconnect_now(&d_root, &d_state);
+            });
+            append(&actions, &refresh_btn);
+            append(&actions, &disc_btn);
+        }
+    } else {
+        // External redirect to GitHub Wiki
+        let wiki_link = el("a", "header-link header-link-anchor");
+        let _ = wiki_link.set_attribute("href", WIKI_URL);
+        let _ = wiki_link.set_attribute("target", "_blank");
+        let _ = wiki_link.set_attribute("rel", "noopener noreferrer");
+        append(&wiki_link, &svg_el("", SVG_HELP));
+        append(&wiki_link, &text_el("span", "header-link-label", "Troubleshooting & Guides"));
+        append(&actions, &wiki_link);
     }
 
     append(&inner, &actions);
@@ -1015,10 +1184,10 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
         .collect();
     let total_known = permitted.len() + extra_sessions.len();
 
-    // Bluetooth status bar
+    // Bluetooth status bar (bare Bluetooth icon, no READY TO SCAN pill)
     let status_card = el("section", "status-card");
     let status_left = el("div", "status-left");
-    let badge = svg_el(if supported { "bt-badge" } else { "bt-badge off" }, SVG_BT);
+    let badge = svg_el(if supported { "bt-icon-bare" } else { "bt-icon-bare off" }, SVG_BT);
     let status_text = el("div", "");
     let (status_title, status_sub) = if !secure {
         (
@@ -1043,29 +1212,6 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
     append(&status_card, &status_left);
 
     let status_right = el("div", "status-right");
-    let pill = if !supported {
-        let p = el("span", "count-pill off");
-        append(&p, &el("span", "status-dot"));
-        append(&p, &text_el("span", "", "UNAVAILABLE"));
-        p
-    } else if total_known > 0 {
-        let label = if total_known == 1 {
-            "1 DEVICE FOUND".to_string()
-        } else {
-            format!("{total_known} DEVICES FOUND")
-        };
-        let p = el("span", "count-pill");
-        append(&p, &el("span", "status-dot"));
-        append(&p, &text_el("span", "", &label));
-        p
-    } else {
-        let p = el("span", "count-pill idle");
-        append(&p, &el("span", "status-dot"));
-        append(&p, &text_el("span", "", "READY TO SCAN"));
-        p
-    };
-    append(&status_right, &pill);
-
     let scan_root = root.clone();
     let scan_state = Rc::clone(state);
     let scan_label = if total_known > 0 { "Scan again" } else { "Scan for scooters" };
@@ -1079,10 +1225,10 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
     append(&status_card, &status_right);
     append(&wrap, &status_card);
 
-    // Nearby / known scooters list
+    // Nearby and Saved scooters list
     let sec_head = el("div", "section-head");
     let title_grp = el("div", "section-title-group");
-    append(&title_grp, &text_el("h2", "section-title", "Nearby scooters"));
+    append(&title_grp, &text_el("h2", "section-title", "Nearby and Saved"));
     append(&title_grp, &text_el("span", "count-box", &format!("{total_known:02}")));
     append(&sec_head, &title_grp);
     append(&wrap, &sec_head);
@@ -1139,28 +1285,37 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
             let name = dev.name().unwrap_or_else(|| "Unnamed scooter".into());
             let detected = match_model_by_sn(&name);
             let session = load_session(&name);
-            let model_sub = detected
+            let model_name = detected
                 .as_ref()
-                .map(|m| format!("Ninebot {} · {}", m.model, m.region))
+                .map(|m| format!("Ninebot {}", m.model))
                 .or_else(|| {
-                    session.as_ref().and_then(|s| {
-                        s.model.as_deref().map(|m| {
-                            let r = s.region.as_deref().map(|r| format!(" · {r}")).unwrap_or_default();
-                            format!("Ninebot {m}{r}")
-                        })
-                    })
+                    session
+                        .as_ref()
+                        .and_then(|s| s.model.as_deref().map(|m| format!("Ninebot {m}")))
                 })
-                .unwrap_or_else(|| "Ninebot X3 Bluetooth device".into());
+                .unwrap_or_else(|| "Ninebot X3 scooter".into());
+            let region_code = detected
+                .as_ref()
+                .map(|m| m.region.clone())
+                .or_else(|| session.as_ref().and_then(|s| s.region.clone()));
             let has_key = session.and_then(|s| s.password_hex).is_some();
 
             let card = el("article", "device-card");
             let top = el("div", "device-card-top");
             let left = el("div", "");
             append(&left, &text_el("div", "device-sn", &name));
-            append(&left, &text_el("div", "device-model", &model_sub));
+            let info_row = el("div", "device-info-row");
+            append(&info_row, &text_el("span", "device-model", &model_name));
+            if let Some(reg) = region_code {
+                append(&info_row, &text_el("span", "region-badge", &reg));
+            }
+            append(&left, &info_row);
             append(&top, &left);
             if has_key {
-                append(&top, &text_el("span", "device-meta", "KEY SAVED"));
+                let kb = el("span", "key-saved-badge");
+                append(&kb, &svg_el("", SVG_KEY));
+                append(&kb, &text_el("span", "", "KEY SAVED"));
+                append(&top, &kb);
             }
             append(&card, &top);
 
@@ -1187,26 +1342,33 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
         for sess in extra_sessions {
             let name = sess.bt_name.clone();
             let detected = match_model_by_sn(&name);
-            let model_sub = detected
+            let model_name = detected
                 .as_ref()
-                .map(|m| format!("Ninebot {} · {}", m.model, m.region))
-                .or_else(|| {
-                    sess.model.as_deref().map(|m| {
-                        let r = sess.region.as_deref().map(|r| format!(" · {r}")).unwrap_or_default();
-                        format!("Ninebot {m}{r}")
-                    })
-                })
+                .map(|m| format!("Ninebot {}", m.model))
+                .or_else(|| sess.model.as_deref().map(|m| format!("Ninebot {m}")))
                 .unwrap_or_else(|| "Saved scooter".into());
+            let region_code = detected
+                .as_ref()
+                .map(|m| m.region.clone())
+                .or_else(|| sess.region.clone());
             let has_key = sess.password_hex.is_some();
 
             let card = el("article", "device-card");
             let top = el("div", "device-card-top");
             let left = el("div", "");
             append(&left, &text_el("div", "device-sn", &name));
-            append(&left, &text_el("div", "device-model", &model_sub));
+            let info_row = el("div", "device-info-row");
+            append(&info_row, &text_el("span", "device-model", &model_name));
+            if let Some(reg) = region_code {
+                append(&info_row, &text_el("span", "region-badge", &reg));
+            }
+            append(&left, &info_row);
             append(&top, &left);
             if has_key {
-                append(&top, &text_el("span", "device-meta", "KEY SAVED"));
+                let kb = el("span", "key-saved-badge");
+                append(&kb, &svg_el("", SVG_KEY));
+                append(&kb, &text_el("span", "", "KEY SAVED"));
+                append(&top, &kb);
             }
             append(&card, &top);
 
@@ -1260,16 +1422,16 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
     wrap
 }
 
-fn render_guides_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
+fn render_privacy_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     let wrap = el("div", "");
     let heading = el("div", "connect-heading");
-    append(&heading, &text_el("h1", "page-title", "Troubleshooting & Guides"));
+    append(&heading, &text_el("h1", "page-title", "Privacy Policy"));
     append(
         &heading,
         &text_el(
             "p",
             "page-sub",
-            "Common Bluetooth and Encryption2 pairing issues on Ninebot X3 scooters.",
+            "NBDT runs entirely inside your browser with no backend servers or tracking.",
         ),
     );
     append(&wrap, &heading);
@@ -1277,55 +1439,28 @@ fn render_guides_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Elemen
     let grid = el("div", "guide-grid");
 
     let c1 = el("section", "guide-card");
-    append(&c1, &text_el("h2", "guide-title", "Scooter does not show up"));
-    let ul1 = el("ul", "guide-list");
-    for item in [
-        "Turn the scooter on and make sure the display is awake.",
-        "Close the official Segway Mobility app so it releases the BLE link.",
-        "Use Chrome on Android, or Chrome / Edge on desktop over HTTPS.",
-        "If filtering hides your scooter, click \"Show all devices\".",
-    ] {
-        append(&ul1, &text_el("li", "", item));
-    }
-    append(&c1, &ul1);
+    append(&c1, &text_el("h2", "guide-title", "No remote data collection"));
+    append(
+        &c1,
+        &text_el(
+            "p",
+            "guide-body",
+            "Scooter serial numbers, telemetry, pairing keys, and diagnostic logs never leave your device. There are no analytics scripts, cookies, or external API calls during Bluetooth sessions.",
+        ),
+    );
     append(&grid, &c1);
 
     let c2 = el("section", "guide-card");
-    append(&c2, &text_el("h2", "guide-title", "Pairing & power-button prompt"));
-    let ul2 = el("ul", "guide-list");
-    for item in [
-        "When prompted, press the scooter's power button once firmly.",
-        "Already paired to another app? Pressing the power button overwrites the session key, or you can import your existing 32-hex key in Diagnostics.",
-        "Wait 3 seconds between disconnected attempts before retrying.",
-    ] {
-        append(&ul2, &text_el("li", "", item));
-    }
-    append(&c2, &ul2);
+    append(&c2, &text_el("h2", "guide-title", "Local browser storage"));
+    append(
+        &c2,
+        &text_el(
+            "p",
+            "guide-body",
+            "When \"Remember pairing key\" is enabled, NBDT stores session metadata and your scooter's pairing key in localStorage so you can reconnect without re-pairing. You can delete any saved entry or disable storage anytime.",
+        ),
+    );
     append(&grid, &c2);
-
-    let c3 = el("section", "guide-card");
-    append(&c3, &text_el("h2", "guide-title", "Supported models (X3 generation)"));
-    append(
-        &c3,
-        &text_el(
-            "p",
-            "guide-body",
-            "NBDT targets Max G3 (HW 258), ZT3 Pro (HW 256), and F3 / F3 Pro (HW 259) using Encryption2 (0x5A 0xA5). E3 and older M365/ES/Max G2 generations are not targeted by this build.",
-        ),
-    );
-    append(&grid, &c3);
-
-    let c4 = el("section", "guide-card");
-    append(&c4, &text_el("h2", "guide-title", "Capturing auth diagnostics"));
-    append(
-        &c4,
-        &text_el(
-            "p",
-            "guide-body",
-            "If PRE_COMM, SET_PWD, or AUTH fails, open Diagnostics from the footer and use Copy log / Copy frames. Auth challenges and pairing passwords are automatically redacted from logs.",
-        ),
-    );
-    append(&grid, &c4);
 
     append(&wrap, &grid);
 
@@ -1335,8 +1470,90 @@ fn render_guides_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Elemen
     append(
         &back_row,
         &button("Back to Connect screen", "btn btn-sm", move || {
-            b_state.borrow_mut().screen = Screen::Home;
-            render(&b_root, &b_state);
+            navigate(&b_root, &b_state, Screen::Home);
+        }),
+    );
+    append(&wrap, &back_row);
+    wrap
+}
+
+fn render_licenses_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
+    let wrap = el("div", "");
+    let heading = el("div", "connect-heading");
+    append(&heading, &text_el("h1", "page-title", "Open Source Licenses & Credits"));
+    append(
+        &heading,
+        &text_el(
+            "p",
+            "page-sub",
+            "Third-party references and open-source software used in NBDT.",
+        ),
+    );
+    append(&wrap, &heading);
+
+    let grid = el("div", "guide-grid");
+
+    let c1 = el("section", "guide-card");
+    append(&c1, &text_el("h2", "guide-title", "NBDT / NBDTools (MIT License)"));
+    let p1 = el("p", "guide-body");
+    append(&p1, &ext_link("NBDT", REPO_URL, "license-link"));
+    append(
+        &p1,
+        &text_el(
+            "span",
+            "",
+            " is open-source software distributed under the MIT License. Segway and Ninebot are trademarks of their respective owners; NBDT is not affiliated with or endorsed by Segway Inc. or Ninebot.",
+        ),
+    );
+    append(&c1, &p1);
+    append(&grid, &c1);
+
+    let c2 = el("section", "guide-card");
+    append(&c2, &text_el("h2", "guide-title", "Protocol & Handshake References"));
+    let ul = el("ul", "guide-list");
+    let li1 = el("li", "");
+    append(&li1, &ext_link("sfw9/g3-connect", "https://github.com/sfw9/g3-connect", "license-link"));
+    append(&li1, &text_el("span", "", " — reference for the verified MAX G3 Web Bluetooth Encryption2 handshake (single-write 29B ATT frames, chained counters, 500 ms repeat cadence)."));
+    append(&ul, &li1);
+
+    let li2 = el("li", "");
+    append(&li2, &ext_link("segway-ninebot-ble-cli", "https://nootnooot.codeberg.page/segway-ninebot-ble/", "license-link"));
+    append(&li2, &text_el("span", "", " (Copyright 2026 NootNooot, Apache License 2.0) — reference Python protocol, board map, and crypto implementation."));
+    append(&ul, &li2);
+
+    let li3 = el("li", "");
+    append(&li3, &text_el("span", "", "Rust crates: "));
+    for (i, (name, url)) in [
+        ("serde", "https://crates.io/crates/serde"),
+        ("serde_json", "https://crates.io/crates/serde_json"),
+        ("wasm-bindgen", "https://crates.io/crates/wasm-bindgen"),
+        ("wasm-bindgen-futures", "https://crates.io/crates/wasm-bindgen-futures"),
+        ("js-sys", "https://crates.io/crates/js-sys"),
+        ("web-sys", "https://crates.io/crates/web-sys"),
+        ("futures-channel", "https://crates.io/crates/futures-channel"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i > 0 {
+            append(&li3, &text_el("span", "", ", "));
+        }
+        append(&li3, &ext_link(name, url, "license-link"));
+    }
+    append(&ul, &li3);
+
+    append(&c2, &ul);
+    append(&grid, &c2);
+
+    append(&wrap, &grid);
+
+    let back_row = el("div", "list-foot-note");
+    let b_root = root.clone();
+    let b_state = Rc::clone(state);
+    append(
+        &back_row,
+        &button("Back to Connect screen", "btn btn-sm", move || {
+            navigate(&b_root, &b_state, Screen::Home);
         }),
     );
     append(&wrap, &back_row);
@@ -1392,111 +1609,465 @@ fn render_busy_screen(
     card
 }
 
-fn render_dashboard(
-    _root: &Element,
-    _state: &Rc<RefCell<AppState>>,
+fn render_dashboard_shell(
+    root: &Element,
+    state: &Rc<RefCell<AppState>>,
     data: &DashboardData,
+    is_demo: bool,
+    tab: DashTab,
+    diagnostics_open: bool,
+    error: Option<String>,
 ) -> Element {
-    let wrap = el("div", "dashboard");
+    let shell = el("div", "dash-shell");
+
+    // Sidebar
+    let sidebar = el("aside", "dash-sidebar");
+    let sb_brand: HtmlButtonElement = el("button", "sidebar-brand").dyn_into().expect("button");
+    sb_brand.set_type("button");
+    let logo = el("img", "brand-logo");
+    let _ = logo.set_attribute("src", "./nbdtools-logo.png");
+    let _ = logo.set_attribute("alt", "NBDTools");
+    let _ = logo.set_attribute("height", "24");
+    append(&sb_brand, &logo);
+    let b_root = root.clone();
+    let b_state = Rc::clone(state);
+    let b_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        switch_dash_tab(&b_root, &b_state, DashTab::Overview);
+    });
+    let _ = sb_brand.add_event_listener_with_callback("click", b_cb.as_ref().unchecked_ref());
+    b_cb.forget();
+    append(&sidebar, &sb_brand);
+
+    let nav = el("nav", "sidebar-nav");
+    for (item_tab, icon, label) in [
+        (DashTab::Overview, SVG_GRID, "Overview"),
+        (DashTab::Toolkit, SVG_WRENCH, "Toolkit"),
+        (DashTab::Flash, SVG_BOLT, "Flash"),
+        (DashTab::Dashboard, SVG_GAUGE, "Dashboard"),
+    ] {
+        let cls = if tab == item_tab { "nav-item active" } else { "nav-item" };
+        let t_root = root.clone();
+        let t_state = Rc::clone(state);
+        append(
+            &nav,
+            &icon_button(icon, label, false, cls, move || {
+                switch_dash_tab(&t_root, &t_state, item_tab);
+            }),
+        );
+    }
+    append(&sidebar, &nav);
+
+    append(&sidebar, &el("div", "sidebar-divider"));
+
+    let exit_label = if is_demo { "Exit demo" } else { "Disconnect" };
+    let e_root = root.clone();
+    let e_state = Rc::clone(state);
+    append(
+        &sidebar,
+        &icon_button(SVG_LOGOUT, exit_label, false, "nav-item", move || {
+            if is_demo {
+                e_state.borrow_mut().dash_tab = DashTab::Overview;
+                navigate(&e_root, &e_state, Screen::Home);
+            } else {
+                disconnect_now(&e_root, &e_state);
+            }
+        }),
+    );
+
+    append(&sidebar, &text_el("div", "sidebar-footer", &format!("v{BUILD_VERSION}")));
+    append(&shell, &sidebar);
+
+    // Main column
+    let main_col = el("div", "dash-main");
+
+    // Topbar
+    let topbar = el("header", "dash-topbar");
+    append(&topbar, &text_el("h1", "dash-topbar-title", tab.topbar_title()));
+
+    let top_actions = el("div", "dash-topbar-actions");
+    if !is_demo {
+        let busy = state.borrow().busy_op;
+        let r_root = root.clone();
+        let r_state = Rc::clone(state);
+        let refresh_btn = button(
+            if busy { "Reading…" } else { "Refresh" },
+            "btn btn-sm",
+            move || {
+                start_refresh_flow(r_root.clone(), Rc::clone(&r_state));
+            },
+        );
+        if busy {
+            refresh_btn.set_disabled(true);
+        }
+        append(&top_actions, &refresh_btn);
+    }
+
+    let g_root = root.clone();
+    let g_state = Rc::clone(state);
+    let gear_cls = if diagnostics_open { "icon-btn active" } else { "icon-btn" };
+    let gear_btn: HtmlButtonElement = el("button", gear_cls).dyn_into().expect("button");
+    gear_btn.set_type("button");
+    let _ = gear_btn.set_attribute("title", "Advanced & Diagnostics");
+    let _ = gear_btn.set_attribute("aria-label", "Advanced & Diagnostics");
+    append(&gear_btn, &svg_el("", SVG_GEAR));
+    let g_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        let mut st = g_state.borrow_mut();
+        st.diagnostics_open = !st.diagnostics_open;
+        drop(st);
+        render(&g_root, &g_state);
+    });
+    let _ = gear_btn.add_event_listener_with_callback("click", g_cb.as_ref().unchecked_ref());
+    g_cb.forget();
+    append(&top_actions, &gear_btn);
+    append(&topbar, &top_actions);
+    append(&main_col, &topbar);
+
+    // Demo banner
+    if is_demo {
+        let banner = el("div", "demo-banner");
+        let b_left = el("div", "demo-banner-left");
+        append(&b_left, &svg_el("", SVG_FLASK));
+        append(&b_left, &text_el("span", "", "DEMO MODE"));
+        append(&banner, &b_left);
+        let x_root = root.clone();
+        let x_state = Rc::clone(state);
+        append(
+            &banner,
+            &button("Exit demo", "btn-text", move || {
+                x_state.borrow_mut().dash_tab = DashTab::Overview;
+                navigate(&x_root, &x_state, Screen::Home);
+            }),
+        );
+        append(&main_col, &banner);
+    }
+
+    // Content area
+    let content = el("main", "dash-content");
+    let view = el("div", "page-view");
+    if let Some(err) = error {
+        append(&view, &render_error_banner(root, state, &err));
+    }
+    match tab {
+        DashTab::Overview => append(&view, &render_overview_tab(root, state, data, is_demo)),
+        DashTab::Toolkit => append(
+            &view,
+            &render_placeholder_tab(
+                "Toolkit",
+                "Device utilities, region configuration, and diagnostic commands for X3-series scooters are planned for an upcoming beta build.",
+            ),
+        ),
+        DashTab::Flash => append(
+            &view,
+            &render_placeholder_tab(
+                "Firmware Flash",
+                "Firmware flashing is not enabled yet. Read-only inspection and live telemetry are available in Overview and Dashboard.",
+            ),
+        ),
+        DashTab::Dashboard => append(&view, &render_dashboard_tab(data)),
+    }
+    append(&content, &view);
+
+    if diagnostics_open {
+        append(&content, &render_diagnostics_panel(root, state));
+    }
+
+    append(&main_col, &content);
+    append(&shell, &main_col);
+    shell
+}
+
+fn scooter_image_for_hw_id(hw_id: Option<u16>) -> &'static str {
+    match hw_id {
+        Some(256) => "./scooter-zt3.png",
+        Some(259) => "./scooter-f3.png",
+        _ => "./scooter-g3.png",
+    }
+}
+
+fn render_overview_tab(
+    root: &Element,
+    state: &Rc<RefCell<AppState>>,
+    data: &DashboardData,
+    is_demo: bool,
+) -> Element {
+    let wrap = el("div", "");
+    let grid = el("div", "overview-grid");
     let ident = &data.ident;
     let tel = &data.telemetry;
     let model = ident.model.as_ref();
 
-    // 1. Identity panel
-    let hero = el("section", "panel");
-    let head = el("div", "dash-top");
-    let title_wrap = el("div", "");
-    let model_name = model.map(|m| m.model.as_str()).unwrap_or("Ninebot X3");
-    append(&title_wrap, &text_el("h1", "dash-model", model_name));
-    let sub_region = model
-        .map(|m| format!("{} · {}", m.region_name, m.stock_speed))
-        .unwrap_or_else(|| "Unrecognized SN prefix (E3 is not supported)".into());
-    append(&title_wrap, &text_el("div", "dash-sub", &sub_region));
-    append(&head, &title_wrap);
-
-    let pill = el("span", "count-pill");
-    append(&pill, &el("span", "status-dot"));
-    append(&pill, &text_el("span", "", "CONNECTED"));
-    append(&head, &pill);
-    append(&hero, &head);
-
-    let meta = el("div", "meta-grid");
-    append(
-        &meta,
-        &stat_tile(
-            "Region Code",
-            model.map(|m| m.region.as_str()).unwrap_or("Unknown"),
-            "accent",
-            None,
-        ),
-    );
-    append(
-        &meta,
-        &stat_tile(
-            "Stock Speed",
-            model.map(|m| m.stock_speed.as_str()).unwrap_or("—"),
-            "",
-            None,
-        ),
-    );
-    append(
-        &meta,
-        &stat_tile(
-            "SN Prefix",
-            model.map(|m| m.prefix.as_str()).unwrap_or("—"),
-            "mono",
-            None,
-        ),
-    );
-    append(
-        &meta,
-        &stat_tile(
-            "HW ID",
-            &model.map(|m| m.hw_id.to_string()).unwrap_or_else(|| "—".into()),
-            "mono",
-            None,
-        ),
-    );
-    append(&hero, &meta);
-
-    let sn_row = el("div", "sn-row");
-    let sn_text = el("div", "");
-    append(&sn_text, &text_el("span", "micro-label", "SERIAL NUMBER"));
     let sn_display = if ident.serial_number.is_empty() {
         &data.bt_name
     } else {
         &ident.serial_number
     };
-    append(&sn_text, &text_el("div", "sn-value", sn_display));
-    append(&sn_row, &sn_text);
+
+    // Left: Scooter hero card — model, transparent scooter PNG, and battery left ONLY
+    let hero = el("section", "scooter-hero-card");
+    let head = el("div", "scooter-hero-head");
+    let title_wrap = el("div", "");
+    let model_name = model
+        .map(|m| format!("Ninebot {}", m.model))
+        .unwrap_or_else(|| "Ninebot X3".into());
+    append(&title_wrap, &text_el("h2", "scooter-hero-model", &model_name));
+    let sub_line = model
+        .map(|m| format!("Segway {}", m.model))
+        .unwrap_or_else(|| "Unrecognized SN prefix (E3 is not supported)".into());
+    append(&title_wrap, &text_el("div", "scooter-hero-sub", &sub_line));
+    append(&head, &title_wrap);
+
+    if let Some(m) = model {
+        append(&head, &text_el("span", "region-badge", &m.region));
+    }
+    append(&hero, &head);
+
+    let stage = el("div", "scooter-stage");
+    let img = el("img", "scooter-img");
+    let _ = img.set_attribute("src", scooter_image_for_hw_id(model.map(|m| m.hw_id)));
+    let _ = img.set_attribute("alt", &model_name);
+    append(&stage, &img);
+    append(&hero, &stage);
+
+    let pct_val = tel.battery_pct.or(tel.bms_soc_pct);
+    let strip = el("div", "overview-battery-strip");
+    append(&strip, &text_el("span", "micro-label", "BATTERY"));
+    let track = el("div", "bat-track");
+    if let Some(p) = pct_val {
+        let fill_cls = if p >= 50 { "bat-fill ok" } else if p >= 20 { "bat-fill warn" } else { "bat-fill err" };
+        let fill = el("div", fill_cls);
+        let _ = fill.set_attribute("style", &format!("width: {}%", p.min(100)));
+        append(&track, &fill);
+        append(&strip, &track);
+        let tone = if p >= 50 { "ok" } else if p >= 20 { "warn" } else { "err" };
+        append(&strip, &text_el("span", &format!("mono {tone}"), &format!("{p}%")));
+    } else {
+        append(&strip, &track);
+        append(&strip, &text_el("span", "mono", "—"));
+    }
+    append(&hero, &strip);
+    append(&grid, &hero);
+
+    // Right: Clean firmware & identity table + Hardware details toggle button
+    let info_col = el("div", "info-col");
+    let table = el("section", "info-table-card");
+    for (k, v) in [
+        ("BLE", fmt_version(ident.versions.ble)),
+        ("VCU", fmt_version(ident.versions.vcu)),
+        ("MCU", fmt_version(ident.versions.mcu)),
+        ("TFT Display", fmt_version(ident.versions.display)),
+        ("BMS 1", fmt_version(ident.versions.bms1)),
+        ("BMS 2", fmt_version(ident.versions.bms2)),
+    ] {
+        append(&table, &info_row(k, &v));
+    }
+
+    let sn_row = el("div", "info-row");
+    append(&sn_row, &text_el("span", "info-key", "Serial number"));
+    let sn_val = el("span", "info-val");
+    append(&sn_val, &text_el("span", "", sn_display));
     let sn_copy = sn_display.to_string();
     append(
-        &sn_row,
-        &button("Copy", "btn btn-sm btn-ghost", move || {
+        &sn_val,
+        &button("Copy", "copy-mini", move || {
             copy_to_clipboard(sn_copy.clone())
         }),
     );
-    append(&hero, &sn_row);
-    append(&wrap, &hero);
+    append(&sn_row, &sn_val);
+    append(&table, &sn_row);
 
-    // 2. Firmware versions
-    let fw_card = el("section", "panel");
-    append(&fw_card, &text_el("h2", "panel-title", "Firmware Versions"));
-    let fw_grid = el("div", "grid-3");
-    for (name, ver) in [
-        ("VCU (Controller)", fmt_version(ident.versions.vcu)),
-        ("MCU (Motor)", fmt_version(ident.versions.mcu)),
-        ("Display (TFT)", fmt_version(ident.versions.display)),
-        ("BLE (Bluetooth)", fmt_version(ident.versions.ble)),
-        ("BMS 1 (Main)", fmt_version(ident.versions.bms1)),
-        ("BMS 2 (External)", fmt_version(ident.versions.bms2)),
-    ] {
-        append(&fw_grid, &stat_tile(name, &ver, "mono", None));
+    let region_label = model
+        .map(|m| format!("{} · {} ({})", m.region, m.region_name, m.stock_speed))
+        .unwrap_or_else(|| "Unknown".into());
+    append(&table, &info_row("Region", &region_label));
+    append(&info_col, &table);
+
+    let hw_open = state.borrow().hw_details_open;
+    let toggle_row = el("div", "hw-toggle-row");
+    let t_root = root.clone();
+    let t_state = Rc::clone(state);
+    append(
+        &toggle_row,
+        &button(
+            if hw_open { "Hide hardware details" } else { "Hardware details" },
+            "btn btn-sm btn-ghost",
+            move || {
+                let mut st = t_state.borrow_mut();
+                st.hw_details_open = !st.hw_details_open;
+                drop(st);
+                render(&t_root, &t_state);
+            },
+        ),
+    );
+    append(&info_col, &toggle_row);
+    append(&grid, &info_col);
+    append(&wrap, &grid);
+
+    if hw_open {
+        append(&wrap, &render_hardware_details_panel(data, is_demo));
     }
-    append(&fw_card, &fw_grid);
-    append(&wrap, &fw_card);
 
-    // 3. Battery & power
+    wrap
+}
+
+fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element {
+    let ident = &data.ident;
+    let model = ident.model.as_ref();
+    let model_slug = match model.map(|m| m.hw_id) {
+        Some(256) => "zt3",
+        Some(259) => "f3",
+        _ => "g3",
+    };
+    let sn_display = if ident.serial_number.is_empty() {
+        data.bt_name.clone()
+    } else {
+        ident.serial_number.clone()
+    };
+    let vcu_board = format!("{model_slug}_VCU_AT32");
+    let ble_board = format!("{model_slug}_BLE");
+    let vcu_ver = fmt_version(ident.versions.vcu);
+    let mcu_ver = fmt_version(ident.versions.mcu);
+    let ble_ver = fmt_version(ident.versions.ble);
+    let bms_ver = fmt_version(ident.versions.bms1);
+    let bms2_ver = fmt_version(ident.versions.bms2);
+
+    let vcu_uid = if is_demo { "FF0000000000000000000001" } else { "Not read" };
+    let mcu_uid = if is_demo { "FF0000000000000000000002" } else { "Not read" };
+    let rand_reg = if is_demo { "6366772E7368" } else { "Not read" };
+    let unique_enc = if is_demo { "true" } else { "unknown" };
+    let unrestricted = if is_demo { "true" } else { "unknown" };
+
+    let json_text = format!(
+        "{{\n  \"model\": \"{model_slug}\",\n  \"devices\": {{\n    \"vcu\": {{\n      \"board\": \"{vcu_board}\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": {unique_enc},\n      \"flashing_unrestricted\": {unrestricted},\n      \"uid\": \"{vcu_uid}\",\n      \"firmware_version\": \"{vcu_ver}\",\n      \"serial_number\": \"{sn_display}\",\n      \"random_register\": \"{rand_reg}\"\n    }},\n    \"mcu\": {{\n      \"board\": \"x3_MCU_AT32\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": {unique_enc},\n      \"flashing_unrestricted\": {unrestricted},\n      \"uid\": \"{mcu_uid}\",\n      \"firmware_version\": \"{mcu_ver}\",\n      \"random_register\": \"{rand_reg}\"\n    }},\n    \"ble\": {{\n      \"board\": \"{ble_board}\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": false,\n      \"flashing_unrestricted\": {unrestricted},\n      \"firmware_version\": \"{ble_ver}\"\n    }},\n    \"bms\": {{\n      \"board\": \"x3_BMS\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": false,\n      \"flashing_unrestricted\": {unrestricted},\n      \"firmware_version\": \"{bms_ver}\"\n    }},\n    \"bms_hw\": {{\n      \"firmware_version\": \"{bms2_ver}\"\n    }},\n    \"bms_fw\": {{\n      \"firmware_version\": \"{bms_ver}\"\n    }}\n  }}\n}}"
+    );
+
+    let panel = el("section", "hw-details-panel");
+    let head = el("div", "hw-details-head");
+    append(&head, &text_el("h3", "hw-details-title", "Hardware details"));
+    let copy_json = json_text.clone();
+    append(
+        &head,
+        &button("Copy JSON", "btn btn-sm btn-ghost", move || {
+            copy_to_clipboard(copy_json.clone())
+        }),
+    );
+    append(&panel, &head);
+
+    let cards = el("div", "hw-devices-grid");
+    append(
+        &cards,
+        &hw_device_card(
+            "VCU",
+            &[
+                ("board", vcu_board.as_str(), None),
+                ("cipher", "tea", None),
+                ("unique_enc", unique_enc, Some(if is_demo { "ok" } else { "warn" })),
+                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("uid", vcu_uid, None),
+                ("firmware", vcu_ver.as_str(), None),
+                ("serial", sn_display.as_str(), None),
+                ("random_reg", rand_reg, None),
+            ],
+        ),
+    );
+    append(
+        &cards,
+        &hw_device_card(
+            "MCU",
+            &[
+                ("board", "x3_MCU_AT32", None),
+                ("cipher", "tea", None),
+                ("unique_enc", unique_enc, Some(if is_demo { "ok" } else { "warn" })),
+                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("uid", mcu_uid, None),
+                ("firmware", mcu_ver.as_str(), None),
+                ("random_reg", rand_reg, None),
+            ],
+        ),
+    );
+    append(
+        &cards,
+        &hw_device_card(
+            "BLE",
+            &[
+                ("board", ble_board.as_str(), None),
+                ("cipher", "tea", None),
+                ("unique_enc", "false", None),
+                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("firmware", ble_ver.as_str(), None),
+            ],
+        ),
+    );
+    append(
+        &cards,
+        &hw_device_card(
+            "BMS",
+            &[
+                ("board", "x3_BMS", None),
+                ("cipher", "tea", None),
+                ("unique_enc", "false", None),
+                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("firmware", bms_ver.as_str(), None),
+                ("bms_hw", bms2_ver.as_str(), None),
+                ("bms_fw", bms_ver.as_str(), None),
+            ],
+        ),
+    );
+    let roles = model.map(|m| m.roles).unwrap_or_default();
+    let roles_str = describe_roles(&roles);
+    append(
+        &cards,
+        &hw_device_card(
+            "IDENTIFICATION",
+            &[
+                ("model", model_slug, None),
+                ("vcu_pn", ident.vcu_part_number.as_deref().unwrap_or("—"), None),
+                ("mcu_pn", ident.mcu_part_number.as_deref().unwrap_or("—"), None),
+                ("battery_sn", ident.battery_serial.as_deref().unwrap_or("—"), None),
+                ("roles", roles_str.as_str(), None),
+            ],
+        ),
+    );
+    append(&panel, &cards);
+    panel
+}
+
+fn hw_device_card(title: &str, rows: &[(&str, &str, Option<&str>)]) -> Element {
+    let card = el("div", "hw-device-card");
+    let head = el("div", "hw-device-head");
+    append(&head, &text_el("span", "hw-device-name", title));
+    append(&card, &head);
+    for (k, v, tone) in rows {
+        let row = el("div", "hw-kv");
+        append(&row, &text_el("span", "hw-kv-k", k));
+        let cls = match tone {
+            Some(t) => format!("hw-kv-v {t}"),
+            None => "hw-kv-v".into(),
+        };
+        append(&row, &text_el("span", &cls, v));
+        append(&card, &row);
+    }
+    card
+}
+
+fn info_row(key: &str, value: &str) -> Element {
+    let row = el("div", "info-row");
+    append(&row, &text_el("span", "info-key", key));
+    append(&row, &text_el("span", "info-val", value));
+    row
+}
+
+fn render_placeholder_tab(title: &str, body: &str) -> Element {
+    let panel = el("section", "placeholder-panel");
+    append(&panel, &text_el("h2", "placeholder-title", title));
+    append(&panel, &text_el("p", "guide-body", body));
+    panel
+}
+
+fn render_dashboard_tab(data: &DashboardData) -> Element {
+    let wrap = el("div", "dashboard");
+    let tel = &data.telemetry;
+
+    // 1. Battery & power
     let bat_card = el("section", "panel");
     let bat_head = el("div", "panel-head");
     append(&bat_head, &text_el("h2", "panel-title", "Battery & Power"));
@@ -1531,9 +2102,9 @@ fn render_dashboard(
     append(&bat_card, &bat_grid);
     append(&wrap, &bat_card);
 
-    // 4. Overview
+    // 2. Telemetry overview
     let stats_card = el("section", "panel");
-    append(&stats_card, &text_el("h2", "panel-title", "Scooter Overview"));
+    append(&stats_card, &text_el("h2", "panel-title", "Scooter Telemetry"));
     let sg = el("div", "grid-3");
     append(&sg, &stat_tile("Speed Limit", &tel.speed_limit_kmh.map(|v| format!("{v} km/h")).unwrap_or_else(|| "—".into()), "", None));
     append(&sg, &stat_tile("Max Speed Cap", &tel.rated_speed_kmh.map(|v| format!("{v} km/h")).unwrap_or_else(|| "—".into()), "", None));
@@ -1567,26 +2138,6 @@ fn render_dashboard(
     );
     append(&stats_card, &sg);
     append(&wrap, &stats_card);
-
-    // 5. Hardware details
-    let hw_card = el("section", "panel");
-    append(&hw_card, &text_el("h2", "panel-title", "Hardware Details"));
-    let table = el("div", "kv-list");
-    let roles = model.map(|m| m.roles).unwrap_or_default();
-    for (k, v) in [
-        ("Serial Number", sn_display.to_string()),
-        ("VCU Part Number", ident.vcu_part_number.clone().unwrap_or_else(|| "—".into())),
-        ("MCU Part Number", ident.mcu_part_number.clone().unwrap_or_else(|| "—".into())),
-        ("Battery 1 Serial", ident.battery_serial.clone().unwrap_or_else(|| "—".into())),
-        ("Board Roles", describe_roles(&roles)),
-    ] {
-        let row = el("div", "kv-row");
-        append(&row, &text_el("span", "kv-key", k));
-        append(&row, &text_el("span", "kv-val mono", &v));
-        append(&table, &row);
-    }
-    append(&hw_card, &table);
-    append(&wrap, &hw_card);
     wrap
 }
 
@@ -1769,12 +2320,6 @@ fn render_diagnostics_panel(root: &Element, state: &Rc<RefCell<AppState>>) -> El
     append(&body, &toolbar);
 
     append(&body, &text_el("pre", "log-pre", &state.borrow().logs_text()));
-
-    let test_link = el("a", "btn-text");
-    let _ = test_link.set_attribute("href", "./g3-test.html");
-    test_link.set_text_content(Some("Open temporary WebCrypto test page (g3-test.html)"));
-    append(&body, &test_link);
-
     append(&panel, &body);
     panel
 }
@@ -1788,6 +2333,63 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     append(&left, &text_el("span", "footer-sep", "|"));
     append(&left, &text_el("span", "footer-meta", &format!("build {BUILD_VERSION}")));
     append(&left, &text_el("span", "footer-sep", "|"));
+
+    let p_root = root.clone();
+    let p_state = Rc::clone(state);
+    append(
+        &left,
+        &button("Privacy Policy", "btn-text", move || {
+            if !matches!(p_state.borrow().screen, Screen::Busy { .. } | Screen::Privacy) {
+                navigate(&p_root, &p_state, Screen::Privacy);
+            }
+        }),
+    );
+    append(&left, &text_el("span", "footer-sep", "|"));
+
+    let l_root = root.clone();
+    let l_state = Rc::clone(state);
+    append(
+        &left,
+        &button("Open Source Licenses", "btn-text", move || {
+            if !matches!(l_state.borrow().screen, Screen::Busy { .. } | Screen::Licenses) {
+                navigate(&l_root, &l_state, Screen::Licenses);
+            }
+        }),
+    );
+    append(&left, &text_el("span", "footer-sep", "|"));
+
+    let dm_root = root.clone();
+    let dm_state = Rc::clone(state);
+    let in_demo = matches!(
+        state.borrow().screen,
+        Screen::Dashboard { is_demo: true, .. }
+    );
+    append(
+        &left,
+        &button(if in_demo { "Exit demo" } else { "Demo mode" }, "btn-text", move || {
+            if matches!(dm_state.borrow().screen, Screen::Busy { .. }) {
+                return;
+            }
+            if matches!(
+                dm_state.borrow().screen,
+                Screen::Dashboard { is_demo: true, .. }
+            ) {
+                navigate(&dm_root, &dm_state, Screen::Home);
+            } else {
+                dm_state.borrow_mut().error = None;
+                navigate(
+                    &dm_root,
+                    &dm_state,
+                    Screen::Dashboard {
+                        data: demo_dashboard_data(),
+                        is_demo: true,
+                    },
+                );
+            }
+        }),
+    );
+    append(&left, &text_el("span", "footer-sep", "|"));
+
     let d_root = root.clone();
     let d_state = Rc::clone(state);
     let open = state.borrow().diagnostics_open;
@@ -1807,8 +2409,19 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     append(&inner, &left);
 
     let right = el("div", "footer-right");
-    append(&right, &svg_el("footer-bt-ico", SVG_BT_SM));
-    append(&right, &text_el("span", "", "Bluetooth connection"));
+    let gh = el("a", "footer-link");
+    let _ = gh.set_attribute("href", REPO_URL);
+    let _ = gh.set_attribute("target", "_blank");
+    let _ = gh.set_attribute("rel", "noopener noreferrer");
+    gh.set_text_content(Some("GitHub"));
+    append(&right, &gh);
+    append(&right, &text_el("span", "footer-sep", "|"));
+    let dc = el("a", "footer-link");
+    let _ = dc.set_attribute("href", DISCORD_URL);
+    let _ = dc.set_attribute("target", "_blank");
+    let _ = dc.set_attribute("rel", "noopener noreferrer");
+    dc.set_text_content(Some("Discord"));
+    append(&right, &dc);
     append(&inner, &right);
 
     append(&footer, &inner);
