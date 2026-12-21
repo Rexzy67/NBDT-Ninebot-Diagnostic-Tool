@@ -147,8 +147,9 @@ For test logs, hardware reports, development updates, or contributions, join the
 
 ---
 
-## Attribution & License
+## Credits & Attribution
 
-- NBDT is licensed under the MIT License (see `Cargo.toml`).
-- Reference protocol and crypto files in `backend/vendor/` originate from `segway-ninebot-ble-cli` (Copyright 2026 NootNooot, Apache License 2.0; see `backend/vendor/LICENSE` and `backend/vendor/NOTICE`).
+- **BLE Handshake & `Encryption2` Reference:** [`sfw9/g3-connect`](https://github.com/sfw9/g3-connect) — critical reference for the verified Ninebot MAX G3 Web Bluetooth pairing flow (single-write 29-byte ATT frames, chained RX/TX counters, 500 ms repeat cadence, and WebCrypto validation).
+- **Protocol & Crypto Reference:** `segway-ninebot-ble-cli` (Copyright 2026 NootNooot, Apache License 2.0; see `backend/vendor/LICENSE` and `backend/vendor/NOTICE`).
+- **License:** NBDT is licensed under the MIT License (see `Cargo.toml`).
 - Segway and Ninebot are trademarks of their respective owners. NBDT is an unofficial, independently developed project and is not affiliated with or endorsed by Segway Inc. or Ninebot.

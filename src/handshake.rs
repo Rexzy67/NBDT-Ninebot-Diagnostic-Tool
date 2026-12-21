@@ -1368,6 +1368,13 @@ where
             hex: bytes_to_hex_space(&plain),
         });
         if rc == 0 {
+            // Keep the Encryption2 chained counter ahead of verified scooter frames.
+            if let Some(rx_c) = read_wire_counter(&resp_enc) {
+                let rx_u32 = u32::from(rx_c);
+                if rx_u32 > 0 {
+                    crypto.set_counter(crypto.counter().max(rx_u32));
+                }
+            }
             return Ok(parse_frame(&plain));
         }
         on_event(HandshakeEvent::Log {
