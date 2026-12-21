@@ -59,7 +59,7 @@ extern "C" {
     fn connect(this: &BluetoothRemoteGattServer) -> Promise;
 
     #[wasm_bindgen(method)]
-    fn disconnect(this: &BluetoothRemoteGattServer);
+    pub fn disconnect(this: &BluetoothRemoteGattServer);
 
     #[wasm_bindgen(method, js_name = getPrimaryService)]
     fn get_primary_service(this: &BluetoothRemoteGattServer, uuid: &str) -> Promise;

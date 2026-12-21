@@ -264,29 +264,66 @@ pub fn classify_rx_frame(
 }
 
 /// Read-only diagnostic helper: checks whether an `rc != 0` frame decrypts cleanly
-/// under an alternate key pair. Strictly for logging — never used to accept frames.
+/// under an alternate key pair (or off-by-one counter). Strictly for logging —
+/// never used to accept frames.
 fn probe_alt_key_label(
     wire: &[u8],
     ecb_input: [u8; 16],
     auth: &[u8; 16],
     bt_name: &[u8],
+    sn: &[u8],
     password: Option<&[u8; 16]>,
-) -> Option<&'static str> {
+) -> Option<String> {
     let mut candidates: Vec<(&'static str, &[u8], Option<&[u8]>)> = vec![
         ("name+FW_DATA", bt_name, Some(&FW_DATA)),
         ("name+null", bt_name, None),
         ("name+auth", bt_name, Some(auth)),
+        ("sn+auth", sn, Some(auth)),
     ];
     if let Some(pw) = password {
         candidates.push(("password+auth", pw, Some(auth)));
+        candidates.push(("password+FW_DATA", pw, Some(&FW_DATA)));
+        candidates.push(("password+null", pw, None));
     }
+
     let mut probe = NbCrypto::new(ecb_input);
     probe.set_auth_param(auth);
-    for (label, k1, k2) in candidates {
-        probe.set_key(Some(k1), k2);
+    for (label, k1, k2) in &candidates {
+        probe.set_key(Some(*k1), *k2);
         let (pt, rc) = probe.decrypt(wire);
         if rc == 0 && parse_frame(&pt).is_some() {
-            return Some(label);
+            return Some(format!("{label} -> {}", bytes_to_hex_space(&pt)));
+        }
+    }
+
+    // Check off-by-one counters on wire tail for SN-mode frames
+    if wire.len() >= 9 {
+        let rx_ctr = u16::from_be_bytes([wire[wire.len() - 2], wire[wire.len() - 1]]);
+        if rx_ctr > 0 {
+            let ctr_variants = [rx_ctr.saturating_sub(1), rx_ctr.saturating_add(1)];
+            let mut key_checks: Vec<(&'static str, &[u8])> = vec![("name+auth", bt_name)];
+            if let Some(pw) = password {
+                key_checks.push(("password+auth", pw));
+            }
+            for alt_ctr in ctr_variants {
+                if alt_ctr == 0 || alt_ctr == rx_ctr {
+                    continue;
+                }
+                let mut tweaked = wire.to_vec();
+                let n = tweaked.len();
+                tweaked[n - 2] = (alt_ctr >> 8) as u8;
+                tweaked[n - 1] = (alt_ctr & 0xff) as u8;
+                for (label, k1) in &key_checks {
+                    probe.set_key(Some(*k1), Some(auth));
+                    let (pt, rc) = probe.decrypt(&tweaked);
+                    if rc == 0 && parse_frame(&pt).is_some() {
+                        return Some(format!(
+                            "{label} [altCtr={alt_ctr}] -> {}",
+                            bytes_to_hex_space(&pt)
+                        ));
+                    }
+                }
+            }
         }
     }
     None
@@ -1003,18 +1040,25 @@ where
             continue;
         }
         if rc != 0 {
-            if let Some(alt_label) = probe_alt_key_label(
+            on_event(HandshakeEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "RX SET_PWD raw wire: {} | plain: {}",
+                    bytes_to_hex_space(&resp_enc),
+                    bytes_to_hex_space(&plain)
+                ),
+            });
+            if let Some(alt_match) = probe_alt_key_label(
                 &resp_enc,
                 pre.gen.ecb_input(),
                 &pre.auth,
                 bt_name,
+                &pre.sn,
                 Some(&new_pwd),
             ) {
                 on_event(HandshakeEvent::Log {
                     level: LogLevel::Warn,
-                    msg: format!(
-                        "DIAGNOSTIC ONLY (ignored): rc!=0 SET_PWD frame matched key '{alt_label}'"
-                    ),
+                    msg: format!("DIAGNOSTIC ONLY (ignored): rc!=0 SET_PWD matched {alt_match}"),
                 });
             }
             continue;
@@ -1227,18 +1271,25 @@ where
             });
 
             if rc != 0 {
-                if let Some(alt_label) = probe_alt_key_label(
+                on_event(HandshakeEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!(
+                        "RX AUTH raw wire: {} | plain: {}",
+                        bytes_to_hex_space(&resp_enc),
+                        bytes_to_hex_space(&plain)
+                    ),
+                });
+                if let Some(alt_match) = probe_alt_key_label(
                     &resp_enc,
                     pre.gen.ecb_input(),
                     &pre.auth,
                     bt_name,
+                    &pre.sn,
                     Some(password),
                 ) {
                     on_event(HandshakeEvent::Log {
                         level: LogLevel::Warn,
-                        msg: format!(
-                            "DIAGNOSTIC ONLY (ignored): rc!=0 AUTH frame matched key '{alt_label}'"
-                        ),
+                        msg: format!("DIAGNOSTIC ONLY (ignored): rc!=0 AUTH matched {alt_match}"),
                     });
                 }
                 continue;

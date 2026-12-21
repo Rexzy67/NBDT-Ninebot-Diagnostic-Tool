@@ -7,7 +7,7 @@
 //!   Bluetooth picker scanning. No fake placeholder scooters.
 //! - Unified Busy/Pairing, Dashboard, Troubleshooting, and Diagnostics views.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
@@ -19,7 +19,7 @@ use web_sys::{
 
 use crate::ble::{
     is_secure_context, is_user_cancel, js_err_string, list_permitted_devices, request_scooter,
-    web_bluetooth_supported, BluetoothDevice, WebBleTransport,
+    web_bluetooth_supported, BluetoothDevice, BluetoothRemoteGattServer, WebBleTransport,
 };
 use crate::boards::{describe_roles, match_model_by_sn, BoardRoles};
 use crate::crypto::{bytes_to_hex, hex_to_bytes, NbCrypto};
@@ -67,6 +67,8 @@ struct AppState {
     permitted_devices: Vec<BluetoothDevice>,
     scanning_known: bool,
     conn: Option<ActiveConn>,
+    active_cancel: Option<Rc<Cell<bool>>>,
+    active_gatt: Option<BluetoothRemoteGattServer>,
     busy_op: bool,
     diagnostics_open: bool,
 }
@@ -83,6 +85,8 @@ impl AppState {
             permitted_devices: Vec::new(),
             scanning_known: false,
             conn: None,
+            active_cancel: None,
+            active_gatt: None,
             busy_op: false,
             diagnostics_open: false,
         }
@@ -371,8 +375,10 @@ async fn connect_with_device(
     device: BluetoothDevice,
 ) {
     let picked_name = device.name().unwrap_or_else(|| "(unnamed)".into());
+    let cancel_flag = Rc::new(Cell::new(false));
     {
         let mut st = state.borrow_mut();
+        st.active_cancel = Some(Rc::clone(&cancel_flag));
         st.push_log(LogLevel::Info, format!("Selected device: {picked_name}"));
         st.screen = Screen::Busy {
             step: format!("Connecting to {picked_name}…"),
@@ -419,6 +425,7 @@ async fn connect_with_device(
             Ok(t) => t,
             Err(msg) => {
                 let mut st = state.borrow_mut();
+                st.active_cancel = None;
                 st.busy_op = false;
                 st.screen = Screen::Home;
                 st.error = Some(msg.clone());
@@ -428,6 +435,16 @@ async fn connect_with_device(
                 return;
             }
         };
+
+    if cancel_flag.get() {
+        transport.disconnect();
+        let mut st = state.borrow_mut();
+        st.active_cancel = None;
+        st.active_gatt = None;
+        return;
+    }
+
+    state.borrow_mut().active_gatt = Some(transport.server.clone());
 
     let name_candidates = transport.name_candidates.clone();
     let primary_name = transport.bt_name.clone();
@@ -533,10 +550,14 @@ async fn connect_with_device(
             let msg = e.to_string();
             transport.disconnect();
             let mut st = state.borrow_mut();
+            let canceled = st.active_cancel.take().is_some_and(|f| f.get());
+            st.active_gatt = None;
             st.busy_op = false;
             st.screen = Screen::Home;
-            st.error = Some(msg.clone());
-            st.push_log(LogLevel::Error, format!("Handshake failed: {msg}"));
+            if !canceled {
+                st.error = Some(msg.clone());
+                st.push_log(LogLevel::Error, format!("Handshake failed: {msg}"));
+            }
             drop(st);
             render(&root, &state);
             return;
@@ -585,6 +606,8 @@ async fn connect_with_device(
     match dash_res {
         Ok(data) => {
             let mut st = state.borrow_mut();
+            st.active_cancel = None;
+            st.active_gatt = None;
             st.conn = Some(ActiveConn {
                 transport,
                 crypto,
@@ -601,10 +624,14 @@ async fn connect_with_device(
             let msg = e.to_string();
             transport.disconnect();
             let mut st = state.borrow_mut();
+            let canceled = st.active_cancel.take().is_some_and(|f| f.get());
+            st.active_gatt = None;
             st.busy_op = false;
             st.screen = Screen::Home;
-            st.error = Some(msg.clone());
-            st.push_log(LogLevel::Error, format!("Failed reading dashboard: {msg}"));
+            if !canceled {
+                st.error = Some(msg.clone());
+                st.push_log(LogLevel::Error, format!("Failed reading dashboard: {msg}"));
+            }
         }
     }
     render(&root, &state);
@@ -666,6 +693,14 @@ fn start_refresh_flow(root: Element, state: Rc<RefCell<AppState>>) {
 
 fn disconnect_now(root: &Element, state: &Rc<RefCell<AppState>>) {
     let mut st = state.borrow_mut();
+    if let Some(flag) = st.active_cancel.take() {
+        flag.set(true);
+    }
+    if let Some(server) = st.active_gatt.take() {
+        if server.connected() {
+            server.disconnect();
+        }
+    }
     if let Some(mut conn) = st.conn.take() {
         conn.transport.disconnect();
     }
