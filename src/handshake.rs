@@ -350,18 +350,19 @@ pub struct HandshakeConfig {
 
 impl Default for HandshakeConfig {
     fn default() -> Self {
+        // Timings and retry cadence aligned with g3-connect (verified on MAX G3 / F3).
         Self {
             gen: ProtocolGen::Gen2,
             ble_board: BoardRoles::default().ble,
             allow_gen3_fallback: true,
             pre_comm_retries: 3,
-            pre_comm_timeout_ms: 3200,
-            pre_set_pwd_settle_ms: 80,
+            pre_comm_timeout_ms: 3000,
+            pre_set_pwd_settle_ms: 0,
             set_pwd_deadline_ms: 60_000,
-            set_pwd_retry_ms: 3000,
-            set_pwd_max_retries: 10,
-            pre_auth_settle_ms: 150,
-            auth_timeout_ms: 2500,
+            set_pwd_retry_ms: 500,
+            set_pwd_max_retries: 120,
+            pre_auth_settle_ms: 0,
+            auth_timeout_ms: 2000,
         }
     }
 }
@@ -959,7 +960,7 @@ where
         if remaining == 0 {
             break;
         }
-        let can_retry = !waiting_for_btn && retry_num < cfg.set_pwd_max_retries;
+        let can_retry = retry_num < cfg.set_pwd_max_retries;
         let wait_ms = if can_retry {
             let until_retry = ((last_send + cfg.set_pwd_retry_ms as i64) - now_loop).max(1) as u32;
             until_retry.min(remaining)
@@ -1069,13 +1070,22 @@ where
         if resp.cmd != CMD_SET_PWD {
             continue;
         }
+        // Chained counter (verified against g3-connect/tests/chained-counter.json):
+        // once a frame passes MAC verification, advance our counter to at least rxCtr.
+        if let Some(rx_c) = cls.rx_ctr {
+            let rx_u32 = u32::from(rx_c);
+            if rx_u32 > 0 {
+                ctrs.record_tx(rx_u32);
+                crypto.set_counter(crypto.counter().max(rx_u32));
+            }
+        }
         match resp.index {
             0 => {
                 if !waiting_for_btn {
                     waiting_for_btn = true;
                     on_event(HandshakeEvent::Log {
                         level: LogLevel::Info,
-                        msg: "STATE: SET_PWD -> WAITING_FOR_BUTTON (index=0; retries paused)"
+                        msg: "STATE: SET_PWD -> WAITING_FOR_BUTTON (index=0 acknowledged; keeping 500ms repeat)"
                             .into(),
                     });
                     on_event(HandshakeEvent::WaitingConfirmation);
@@ -1129,30 +1139,24 @@ fn build_auth_schedule<'a>(
     if used_stored_password {
         push_unique("password+auth [stored #1]", password, 2);
         push_unique("password+auth [stored #2]", password, 3);
-        push_unique("name+auth [fallback]", bt_name, 4);
+        push_unique("password+auth [stored #3]", password, 4);
+        push_unique("name+auth [fallback]", bt_name, 5);
         return plan;
     }
 
-    // 1. Primary path: scooter locked to its SET_PWD reply counter (`rxCtr + 1`).
-    let mut highest_planned = ctrs.tx_max;
-    if let Some(rx) = ctrs.set_pwd_rx_ctr {
-        let rx_next = rx.saturating_add(1);
-        push_unique("password+auth [rx+1]", password, rx_next);
-        highest_planned = highest_planned.max(rx_next);
-    }
-
-    // 2. If SET_PWD retries pushed tx_max >= rxCtr, also probe strictly past tx_max
-    //    with the *right* password key before ever falling back to `name+auth`.
-    let tx_next = ctrs.tx_max.saturating_add(1);
-    push_unique("password+auth [tx_max+1]", password, tx_next);
-    highest_planned = highest_planned.max(tx_next);
-
-    // 3. One extra retry past the highest planned counter for dropped packets.
-    let retry_ctr = highest_planned.saturating_add(1);
-    push_unique("password+auth [retry]", password, retry_ctr);
-
-    // 4. Legacy fallback: some older firmware expects (bt_name, auth) during AUTH.
-    push_unique("name+auth [fallback]", bt_name, retry_ctr.saturating_add(1));
+    // Chained counter (matching g3-connect / Ninebot Encryption2 spec):
+    // never rewind the counter backwards below `tx_max` or `set_pwd_rx_ctr`.
+    let base = ctrs
+        .tx_max
+        .max(ctrs.set_pwd_rx_ctr.unwrap_or(1));
+    let c1 = base.saturating_add(1);
+    let c2 = c1.saturating_add(1);
+    let c3 = c2.saturating_add(1);
+    let c4 = c3.saturating_add(1);
+    push_unique("password+auth [chained #1]", password, c1);
+    push_unique("password+auth [chained #2]", password, c2);
+    push_unique("password+auth [chained #3]", password, c3);
+    push_unique("name+auth [fallback]", bt_name, c4);
     plan
 }
 

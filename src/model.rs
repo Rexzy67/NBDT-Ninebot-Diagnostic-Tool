@@ -121,14 +121,14 @@ fn default_true() -> bool {
 }
 
 fn default_fragment() -> usize {
-    20
+    512
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             remember_password: true,
-            fragment_size: 20,
+            fragment_size: 512,
             write_mode: WriteMode::Auto,
         }
     }

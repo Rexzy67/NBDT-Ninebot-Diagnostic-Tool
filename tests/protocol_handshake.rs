@@ -369,7 +369,7 @@ fn set_pwd_retry_strictly_increments_counter() {
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
     assert_eq!(
         scooter.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 3)]
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 4)]
     );
 }
 
@@ -507,7 +507,7 @@ fn set_pwd_retries_keep_pacing_when_rc1_arrives() {
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
     assert_eq!(
         spam.inner.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 3)]
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 5)]
     );
 }
 
@@ -586,7 +586,6 @@ fn auth_tries_rx_plus_one_then_tx_max_plus_one_with_password_key() {
             ("set_pwd", 3),
             ("set_pwd", 4),
             ("set_pwd", 5),
-            ("auth", 3),
             ("auth", 6),
         ]
     );

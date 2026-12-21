@@ -1707,10 +1707,14 @@ fn render_diagnostics_panel(root: &Element, state: &Rc<RefCell<AppState>>) -> El
     append(&frag_wrap, &text_el("label", "field-label", "Fragment size"));
     let frag_sel: HtmlSelectElement = el("select", "select-input").dyn_into().expect("select");
     let current_frag = state.borrow().prefs.fragment_size;
-    for val in [20usize, 64, 128] {
+    for (val, label) in [
+        (512usize, "512 bytes (Single write)"),
+        (64usize, "64 bytes"),
+        (20usize, "20 bytes (Legacy)"),
+    ] {
         let opt = el("option", "");
         let _ = opt.set_attribute("value", &val.to_string());
-        opt.set_text_content(Some(&format!("{val} bytes")));
+        opt.set_text_content(Some(label));
         if current_frag == val {
             let _ = opt.set_attribute("selected", "");
         }

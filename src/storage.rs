@@ -9,7 +9,7 @@ use crate::crypto::normalize_hex;
 use crate::model::{Prefs, SessionRecord};
 
 pub const SESSIONS_KEY: &str = "nbdt.sessions.v1";
-pub const PREFS_KEY: &str = "nbdt.prefs.v3";
+pub const PREFS_KEY: &str = "nbdt.prefs.v4";
 
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
