@@ -270,6 +270,16 @@ pub fn mount_app() -> Result<(), JsValue> {
         LogLevel::Info,
         format!("NBDT Rust/WASM build {BUILD_VERSION} ready."),
     );
+    match crate::crypto::self_test() {
+        Ok(()) => state.borrow_mut().push_log(
+            LogLevel::Ok,
+            "WASM crypto self-test: PASS (g3-connect Gen2 + chained-counter vectors).".into(),
+        ),
+        Err(reason) => state.borrow_mut().push_log(
+            LogLevel::Error,
+            format!("WASM crypto self-test: FAIL ({reason})"),
+        ),
+    }
     render(&root, &state);
     refresh_permitted_devices(root, state);
     Ok(())
@@ -1759,6 +1769,12 @@ fn render_diagnostics_panel(root: &Element, state: &Rc<RefCell<AppState>>) -> El
     append(&body, &toolbar);
 
     append(&body, &text_el("pre", "log-pre", &state.borrow().logs_text()));
+
+    let test_link = el("a", "btn-text");
+    let _ = test_link.set_attribute("href", "./g3-test.html");
+    test_link.set_text_content(Some("Open temporary WebCrypto test page (g3-test.html)"));
+    append(&body, &test_link);
+
     append(&panel, &body);
     panel
 }

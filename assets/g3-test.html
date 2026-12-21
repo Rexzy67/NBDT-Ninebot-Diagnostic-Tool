@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0b0c" />
+  <link rel="icon" type="image/png" href="./nbdtools-mark.png" />
+  <title>NBDT — Temporary WebCrypto Test (g3-connect flow)</title>
+  <link rel="stylesheet" href="./style.css?v=20261221beta4" />
+  <style>
+    .test-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+    .test-log { min-height: 280px; max-height: 55vh; }
+    .test-note { font-size: 12.5px; color: var(--muted); margin: 8px 0 18px; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="./index.html" style="text-decoration:none;">
+          <img class="brand-logo" src="./nbdtools-logo.png" alt="NBDTools" height="24" />
+          <span class="brand-divider" aria-hidden="true"></span>
+          <span class="brand-long">Temporary WebCrypto Connect Test</span>
+        </a>
+        <div class="header-actions">
+          <a class="header-link" href="./index.html" style="text-decoration:none;">Back to NBDT</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-wrap">
+      <div class="connect-heading">
+        <h1 class="page-title">WebCrypto Connect Test</h1>
+        <p class="page-sub">
+          Temporary standalone page mirroring g3-connect's exact WebCrypto + Web Bluetooth handshake (no Rust/WASM).
+        </p>
+        <p class="test-note">
+          Note: browsers cannot run native Python BLE (bleak) directly, so this runs the identical Encryption2 protocol in pure browser JavaScript + WebCrypto (crypto.subtle). Use it side-by-side with NBDT to isolate any WASM vs. transport difference.
+        </p>
+      </div>
+
+      <section class="panel">
+        <div class="test-controls">
+          <button id="btn-connect" class="btn btn-primary" type="button">Connect &amp; Pair</button>
+          <button id="btn-connect-all" class="btn btn-ghost" type="button">Show all devices</button>
+          <button id="btn-disconnect" class="btn btn-ghost" type="button" disabled>Disconnect</button>
+          <label class="check-row" style="margin-left:auto;">
+            <input id="chk-with-resp" type="checkbox" />
+            <span>Force writeWithResponse</span>
+          </label>
+        </div>
+        <div id="status-line" class="status-sub" style="margin-bottom:14px;">Idle. Turn scooter on and close the official Segway app.</div>
+        <div class="diag-toolbar" style="margin-bottom:8px;">
+          <span class="micro-label">HANDSHAKE LOG</span>
+          <div class="diag-btns">
+            <button id="btn-copy" class="btn btn-sm btn-ghost" type="button">Copy log</button>
+            <button id="btn-clear" class="btn btn-sm btn-ghost" type="button">Clear</button>
+          </div>
+        </div>
+        <pre id="log" class="log-pre test-log"></pre>
+      </section>
+    </main>
+  </div>
+
+  <script type="module">
+    const NORDIC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const CUSTOM = '6e400001-0000-0000-006e-696e65626f74';
+    const FW = unhex('97cfb802844143de56002b3b34780a5d');
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const bytes = (...parts) => Uint8Array.from(parts.flatMap((p) => Array.from(p)));
+    const hex = (a) => Array.from(a, (n) => n.toString(16).padStart(2, '0')).join('');
+    const hexSp = (a) => Array.from(a, (n) => n.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+    function unhex(s) { return Uint8Array.from(s.match(/../g), (n) => parseInt(n, 16)); }
+    const pad16 = (a) => { const b = new Uint8Array(16); b.set(a.slice(0, 16)); return b; };
+    const xor = (a, b) => a.map((n, i) => n ^ b[i]);
+
+    class Encryption2 {
+      constructor(gen2 = true) {
+        this.staticInput = gen2 ? FW : new Uint8Array(16);
+        this.auth = new Uint8Array(16);
+        this.counter = 0;
+        this.lastRx = -1;
+        this.sn = false;
+      }
+      async setKey(first, second = new Uint8Array(16)) {
+        const raw = new Uint8Array(await crypto.subtle.digest('SHA-1', bytes(pad16(first), pad16(second)))).slice(0, 16);
+        this.key = await crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['encrypt']);
+      }
+      async block(input) {
+        return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, this.key, input)).slice(0, 16);
+      }
+      nonce(ctr) {
+        return bytes([ctr >>> 24, (ctr >>> 16) & 255, (ctr >>> 8) & 255, ctr & 255], this.auth.slice(0, 8), [0]);
+      }
+      async mac(plain, nonce) {
+        let x = await this.block(bytes([0x59], nonce, [0, plain.length - 3]));
+        x = await this.block(xor(x, bytes(plain.slice(0, 3), new Uint8Array(13))));
+        for (let i = 3; i < plain.length; i += 16) {
+          x = await this.block(xor(x, pad16(plain.slice(i, i + 16))));
+        }
+        return x.slice(0, 4);
+      }
+      async cryptPayload(payload, nonce) {
+        const out = new Uint8Array(payload.length);
+        for (let off = 0, idx = 1; off < payload.length; off += 16, idx++) {
+          const stream = await this.block(nonce ? bytes([1], nonce, [0, idx]) : this.staticInput);
+          out.set(xor(payload.slice(off, off + 16), stream), off);
+        }
+        return out;
+      }
+      async encrypt(plain) {
+        if (!this.sn) {
+          const p = plain.slice(3);
+          const sum = (~p.reduce((a, b) => a + b, 0)) & 65535;
+          return bytes(plain.slice(0, 3), await this.cryptPayload(p, null), [0, 0, sum & 255, sum >>> 8, 0, 0]);
+        }
+        const ctr = ++this.counter;
+        const nonce = this.nonce(ctr);
+        const tag = xor(await this.mac(plain, nonce), (await this.block(bytes([1], nonce, [0, 0]))).slice(0, 4));
+        return bytes(plain.slice(0, 3), await this.cryptPayload(plain.slice(3), nonce), tag, [ctr >>> 8, ctr & 255]);
+      }
+      async decrypt(raw) {
+        if (raw.length < 13 || raw.length !== raw[2] + 13 || raw[0] !== 0x5a || ![0xa5, 0xb5].includes(raw[1])) {
+          throw new Error('Invalid frame');
+        }
+        const ctr = (raw.at(-2) << 8) | raw.at(-1);
+        const payload = raw.slice(3, -6);
+        if (!ctr) {
+          if (this.sn) throw new Error('Unexpected non-SN frame during session');
+          const p = await this.cryptPayload(payload, null);
+          const sum = (~p.reduce((a, b) => a + b, 0)) & 65535;
+          if (raw.at(-6) !== 0 || raw.at(-5) !== 0 || raw.at(-4) !== (sum & 255) || raw.at(-3) !== (sum >>> 8)) {
+            throw new Error('Checksum mismatch (non-SN)');
+          }
+          return bytes(raw.slice(0, 3), p);
+        }
+        if (!this.sn || ctr <= this.lastRx) throw new Error(`Replay/unexpected counter (ctr=${ctr}, lastRx=${this.lastRx})`);
+        const nonce = this.nonce(ctr);
+        const plain = bytes(raw.slice(0, 3), await this.cryptPayload(payload, nonce));
+        const tag = xor(await this.mac(plain, nonce), (await this.block(bytes([1], nonce, [0, 0]))).slice(0, 4));
+        let diff = 0;
+        tag.forEach((n, i) => { diff |= n ^ raw[raw.length - 6 + i]; });
+        if (diff) throw new Error(`MAC mismatch (ctr=${ctr}, wire=${hexSp(raw)}, plain=${hexSp(plain)})`);
+        this.lastRx = ctr;
+        this.counter = Math.max(this.counter, ctr);
+        return plain;
+      }
+    }
+
+    function frame(board, cmd, index, payload = [], sync = 0xa5) {
+      return bytes([0x5a, sync, payload.length, 0x3e, board, cmd, index], payload);
+    }
+
+    class FrameBuffer {
+      constructor() { this.buffer = new Uint8Array(); }
+      push(chunk) {
+        this.buffer = bytes(this.buffer, chunk);
+        const frames = [];
+        while (this.buffer.length) {
+          let pos = -1;
+          for (let i = 0; i < this.buffer.length - 1; i++) {
+            if (this.buffer[i] === 0x5a && [0xa5, 0xb5].includes(this.buffer[i + 1])) { pos = i; break; }
+          }
+          if (pos < 0) { this.buffer = this.buffer.at(-1) === 0x5a ? Uint8Array.of(0x5a) : new Uint8Array(); break; }
+          this.buffer = this.buffer.slice(pos);
+          if (this.buffer.length < 3) break;
+          const len = this.buffer[2] + 13;
+          if (this.buffer.length < len) break;
+          frames.push(this.buffer.slice(0, len));
+          this.buffer = this.buffer.slice(len);
+        }
+        return frames;
+      }
+    }
+
+    const logEl = document.getElementById('log');
+    const statusEl = document.getElementById('status-line');
+    const btnConn = document.getElementById('btn-connect');
+    const btnAll = document.getElementById('btn-connect-all');
+    const btnDisc = document.getElementById('btn-disconnect');
+    const chkResp = document.getElementById('chk-with-resp');
+    const lines = [];
+    const ts = () => new Date().toTimeString().slice(0, 8);
+    const log = (msg) => {
+      const line = `[${ts()}] ${msg}`;
+      lines.push(line);
+      logEl.textContent = lines.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+    const setStatus = (msg) => { statusEl.textContent = msg; };
+
+    let active = null;
+
+    async function runTest(acceptAll) {
+      if (!navigator.bluetooth) {
+        log('ERROR: Web Bluetooth not available in this browser.');
+        return;
+      }
+      const optionalServices = [NORDIC, CUSTOM, 'generic_access'];
+      let device;
+      try {
+        device = await navigator.bluetooth.requestDevice(
+          acceptAll
+            ? { acceptAllDevices: true, optionalServices }
+            : { filters: [{ services: [NORDIC] }, { services: [CUSTOM] }, { namePrefix: '1C' }], optionalServices }
+        );
+      } catch (e) {
+        log(`Picker canceled/error: ${e.message}`);
+        return;
+      }
+
+      btnConn.disabled = true;
+      btnAll.disabled = true;
+      btnDisc.disabled = false;
+
+      let closed = false;
+      let pending = null;
+      let cipher = null;
+      let buffer = new FrameBuffer();
+      let rxChain = Promise.resolve();
+      const listeners = [];
+      let writeChar = null;
+      let useResp = false;
+      let sync = 0xa5;
+      let server = null;
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (pending) { clearTimeout(pending.timer); pending.reject(new Error('Disconnected')); pending = null; }
+        for (const [ch, fn] of listeners) ch.removeEventListener('characteristicvaluechanged', fn);
+        listeners.length = 0;
+        btnConn.disabled = false;
+        btnAll.disabled = false;
+        btnDisc.disabled = true;
+        setStatus('Disconnected.');
+      };
+      active = () => { cleanup(); try { device.gatt?.disconnect(); } catch {} };
+      device.addEventListener('gattserverdisconnected', () => { log('GATT disconnected.'); cleanup(); });
+
+      const request = async (board, cmd, index, payload, expect, matchIndex = index, timeout = 3000, { repeatMs = 0, acceptIndex = null } = {}) => {
+        let op;
+        const reply = new Promise((resolve, reject) => {
+          const finish = (fn, v) => { if (op.done) return; op.done = true; clearTimeout(op.timer); if (pending === op) pending = null; fn(v); };
+          op = { board, expect, index: matchIndex, acceptIndex, done: false, resolve: (v) => finish(resolve, v), reject: (e) => finish(reject, e) };
+          op.timer = setTimeout(() => op.reject(new Error(`Timeout waiting for cmd=0x${cmd.toString(16)}`)), timeout);
+          pending = op;
+        });
+        const settled = reply.catch(() => {});
+        const writer = (async () => {
+          do {
+            await rxChain;
+            if (op.done || closed) return;
+            const wire = await cipher.encrypt(frame(board, cmd, index, payload, sync));
+            if (op.done || closed) return;
+            log(`GATT TX: board=0x${board.toString(16)} cmd=0x${cmd.toString(16)} idx=${index} (${wire.length}B, ctr=${(wire.at(-2) << 8) | wire.at(-1)}, ${useResp ? 'withResp' : 'noResp'})`);
+            if (useResp) await writeChar.writeValueWithResponse(wire);
+            else await writeChar.writeValueWithoutResponse(wire);
+            if (!repeatMs || op.done) return;
+            await Promise.race([sleep(repeatMs), settled]);
+          } while (!op.done && !closed);
+        })().catch((e) => op.reject(e));
+        const res = await reply;
+        await writer;
+        return res;
+      };
+
+      try {
+        setStatus(`Connecting to ${device.name || '(unnamed)'}…`);
+        log(`Selected: ${device.name || '(unnamed)'}`);
+        server = await device.gatt.connect();
+        log('GATT connected.');
+        const services = await server.getPrimaryServices();
+        log(`Services: ${services.map((s) => s.uuid).join(', ')}`);
+        const channels = new Map();
+        for (const svc of services.filter((s) => [NORDIC, CUSTOM].includes(s.uuid))) {
+          const chars = await svc.getCharacteristics();
+          for (const ch of chars) {
+            channels.set(ch.uuid, ch);
+            log(`Char ${ch.uuid} [w=${!!ch.properties.write}, wnr=${!!ch.properties.writeWithoutResponse}, n=${!!ch.properties.notify}, i=${!!ch.properties.indicate}]`);
+            if (ch.properties.notify || ch.properties.indicate) {
+              const label = ch.uuid === '6e400003-b5a3-f393-e0a9-e50e24dcca9e' ? 'Nordic' : 'Ninebot';
+              const handler = (ev) => {
+                const dv = ev.target.value;
+                const data = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength).slice();
+                log(`GATT RX (${label}, ${data.length}B): ${hexSp(data)}`);
+                const packets = buffer.push(data);
+                rxChain = rxChain.then(async () => {
+                  for (const p of packets) {
+                    if (closed) return;
+                    try {
+                      const decoded = await cipher.decrypt(p);
+                      const cmd = decoded[5];
+                      const shown = (cmd === 0x5b && decoded.length >= 23)
+                        ? `${hexSp(decoded.slice(0, 7))} <auth 16B redacted> ${hexSp(decoded.slice(23))}`
+                        : hexSp(decoded);
+                      log(`RX OK: 0x${decoded[3].toString(16)}->0x${decoded[4].toString(16)} cmd=0x${cmd.toString(16)} idx=${decoded[6]} len=${decoded.length - 7} lastRx=${cipher.lastRx} | ${shown}`);
+                      const srcOk = pending && (decoded[3] === pending.board || (pending.expect === 0x5b && [4, 0x21].includes(decoded[3])));
+                      if (srcOk && decoded[4] === 0x3e && decoded[5] === pending.expect && (pending.index === null || decoded[6] === pending.index) && (pending.acceptIndex === null || decoded[6] === pending.acceptIndex)) {
+                        const op = pending;
+                        pending = null;
+                        clearTimeout(op.timer);
+                        op.resolve({ board: decoded[3], index: decoded[6], payload: decoded.slice(7) });
+                      }
+                    } catch (e) {
+                      log(`RX REJECTED: ${e.message}`);
+                    }
+                  }
+                });
+              };
+              ch.addEventListener('characteristicvaluechanged', handler);
+              listeners.push([ch, handler]);
+              await ch.startNotifications();
+              log(`Notifications started on ${ch.uuid}`);
+            }
+          }
+        }
+
+        let name = device.name || '';
+        try {
+          const s = await server.getPrimaryService('generic_access');
+          const ch = await s.getCharacteristic('gap.device_name');
+          name = decoder.decode(await ch.readValue()).replaceAll('\0', '').trim() || name;
+        } catch {}
+        log(`Using name key: '${name}'`);
+        if (!name) throw new Error('Missing device name.');
+
+        const chNordic = channels.get('6e400002-b5a3-f393-e0a9-e50e24dcca9e');
+        if (!chNordic) throw new Error('Nordic write characteristic not found.');
+        writeChar = chNordic;
+        useResp = chkResp.checked ? true : !chNordic.properties.writeWithoutResponse;
+        sync = 0xa5;
+        buffer = new FrameBuffer();
+        cipher = new Encryption2(true);
+        await cipher.setKey(encoder.encode(name), FW);
+
+        setStatus('Sending PRE_COMM…');
+        const pre = await request(4, 0x5b, 0, [], 0x5b, null, 3000);
+        if (pre.payload.length < 30) throw new Error('PRE_COMM payload too short.');
+        const bleBoard = pre.board || 4;
+        const serialBytes = pre.payload.slice(16, 30);
+        cipher.auth = pre.payload.slice(0, 16);
+        cipher.sn = true;
+        cipher.counter = 1;
+        log(`PRE_COMM OK: board=0x${bleBoard.toString(16)}, idx=${pre.index}, sn=${decoder.decode(serialBytes).replaceAll('\0', '')}`);
+
+        const password = crypto.getRandomValues(new Uint8Array(16));
+        await cipher.setKey(encoder.encode(name), cipher.auth);
+        setStatus('Press the scooter power button once to confirm pairing…');
+        log('Starting SET_PWD (500ms repeat, 60s window, WebCrypto random 16B key redacted)…');
+        await request(bleBoard, 0x5c, 0, password, 0x5c, null, 60000, { repeatMs: 500, acceptIndex: 1 });
+        log('SET_PWD confirmed (index=1)!');
+
+        await cipher.setKey(password, cipher.auth);
+        setStatus('Authenticating…');
+        await request(bleBoard, 0x5d, 0, serialBytes, 0x5d, null, 10000, { repeatMs: 500, acceptIndex: 1 });
+        log('AUTH confirmed (index=1)! Session authenticated.');
+
+        const readU16 = async (b, reg) => {
+          const r = await request(b, 1, reg, [2], 4, reg, 3000);
+          return r.payload[0] | (r.payload[1] << 8);
+        };
+        const bleFw = await readU16(bleBoard, 0x01);
+        const vcuFw = await readU16(0x16, 0x17);
+        const mcuFw = await readU16(0x16, 0x18);
+        log(`SUCCESS! BLE=0x${bleFw.toString(16).padStart(4, '0')} VCU=0x${vcuFw.toString(16).padStart(4, '0')} MCU=0x${mcuFw.toString(16).padStart(4, '0')}`);
+        setStatus(`Authenticated! BLE=0x${bleFw.toString(16).padStart(4, '0')} VCU=0x${vcuFw.toString(16).padStart(4, '0')} MCU=0x${mcuFw.toString(16).padStart(4, '0')}`);
+      } catch (e) {
+        log(`FAILED: ${e.message}`);
+        setStatus(`Failed: ${e.message}`);
+      }
+    }
+
+    btnConn.addEventListener('click', () => runTest(false));
+    btnAll.addEventListener('click', () => runTest(true));
+    btnDisc.addEventListener('click', () => active && active());
+    document.getElementById('btn-copy').addEventListener('click', () => navigator.clipboard?.writeText(lines.join('\n')));
+    document.getElementById('btn-clear').addEventListener('click', () => { lines.length = 0; logEl.textContent = ''; });
+    log('Ready. Tap "Connect & Pair" to test g3-connect flow directly in Chrome.');
+  </script>
+</body>
+</html>

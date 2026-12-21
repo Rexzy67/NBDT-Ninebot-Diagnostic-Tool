@@ -664,3 +664,72 @@ pub fn generate_password(auth: &[u8], time_ms: i64) -> [u8; 16] {
     out.copy_from_slice(&digest[..16]);
     out
 }
+
+/// Runs g3-connect's exact Encryption2 + chained-counter vectors inside the live
+/// runtime (including `wasm32-unknown-unknown` in the browser).
+pub fn self_test() -> Result<(), &'static str> {
+    let bt_name = b"1CGBC2510C0000";
+    let auth = hex_to_bytes("00112233445566778899aabbccddeeff").ok_or("bad auth hex")?;
+    let key1 = hex_to_bytes("ffeeddccbbaa99887766554433221100").ok_or("bad key1 hex")?;
+
+    // Gen2 PRE_COMM encrypt/decrypt
+    let mut c = NbCrypto::new(FW_DATA);
+    c.set_key(Some(bt_name), Some(&FW_DATA));
+    let pre_pt = hex_to_bytes("5aa5003e045b00").ok_or("bad pre_pt")?;
+    let pre_ct = c.encrypt(&pre_pt);
+    if bytes_to_hex(&pre_ct) != "5aa500aac9c778000062ff0000" {
+        return Err("gen2 pre_comm encrypt mismatch");
+    }
+    let (pre_dec, pre_rc) = c.decrypt(&pre_ct);
+    if pre_rc != 0 || pre_dec != pre_pt {
+        return Err("gen2 pre_comm decrypt mismatch");
+    }
+
+    // Gen2 SN single-block + multi-block
+    c.set_auth_param(&auth);
+    c.start_sn();
+    c.set_key(Some(&key1), Some(&auth));
+    let pt1 = hex_to_bytes("5aa5023e16026e0300").ok_or("bad pt1")?;
+    let ct1 = c.encrypt(&pt1);
+    if bytes_to_hex(&ct1) != "5aa5026a8e1f7a51ce808f068b0002" {
+        return Err("gen2 sn single-block encrypt mismatch");
+    }
+    let pt2 = hex_to_bytes(
+        "5aa520043e5b01000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    )
+    .ok_or("bad pt2")?;
+    let ct2 = c.encrypt(&pt2);
+    if bytes_to_hex(&ct2)
+        != "5aa520ede325e06c50e51a624d1169cffb7afe741ab87fa8995b383de7dd336ab4817c1d85231e6dcf88340003"
+    {
+        return Err("gen2 sn multi-block encrypt mismatch");
+    }
+    let (d1, rc1) = c.decrypt(&ct1);
+    if rc1 != 0 || d1 != pt1 {
+        return Err("gen2 sn single-block decrypt mismatch");
+    }
+    let (d2, rc2) = c.decrypt(&ct2);
+    if rc2 != 0 || d2 != pt2 {
+        return Err("gen2 sn multi-block decrypt mismatch");
+    }
+
+    // Tampered tag must fail MAC
+    let mut bad = ct1.clone();
+    bad[7] ^= 0x01;
+    if c.decrypt(&bad).1 == 0 {
+        return Err("tampered tag unexpectedly passed");
+    }
+
+    // Chained counter vector (ctr=7 -> 8)
+    let mut cc = NbCrypto::new(FW_DATA);
+    cc.set_auth_param(&auth);
+    cc.set_key(Some(&key1), Some(&auth));
+    cc.set_counter(7);
+    let out_pt = hex_to_bytes("5aa50e3e045d003143474243323531304330303030").ok_or("bad out_pt")?;
+    let out_ct = cc.encrypt(&out_pt);
+    if bytes_to_hex(&out_ct) != "5aa50e4ca299a896d062d911fbf03e05b3bad8734862c67ce50008" {
+        return Err("chained counter vector mismatch");
+    }
+
+    Ok(())
+}
