@@ -601,12 +601,22 @@ where
             }
             if resp2.index == 1 {
                 accepted = true;
+                let tx_before_sync = crypto.counter();
+                // Align with scooterhacking/NinebotCrypto ProtocolNinebot.kt: if SET_PWD
+                // retried ahead of the scooter's reply counter (e.g. txCtr=5, rxCtr=2),
+                // resync counter to rxCtr so AUTH goes out at rxCtr + 1 (e.g. ctr=3).
+                if let Some(rx_ctr) = cls2.rx_ctr {
+                    let rx_u32 = rx_ctr as u32;
+                    if rx_u32 > 0 && tx_before_sync > rx_u32 {
+                        crypto.set_counter(rx_u32);
+                    }
+                }
                 on_event(HandshakeEvent::Log {
                     level: LogLevel::Ok,
                     msg: format!(
-                        "SET_PWD confirmed (retries={retry_num}, txCtr={}, rxCtr={:?}).",
-                        crypto.counter(),
-                        cls2.rx_ctr
+                        "SET_PWD confirmed (retries={retry_num}, txCtr={tx_before_sync}, rxCtr={:?}, syncedCtr={}).",
+                        cls2.rx_ctr,
+                        crypto.counter()
                     ),
                 });
                 break;

@@ -352,10 +352,11 @@ fn set_pwd_retry_strictly_increments_counter() {
     let hs = block_on(handshake(&mut scooter, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |_| {}))
         .expect("handshake succeeds after retry");
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
-    // Counter must strictly increase on SET_PWD retry (2 -> 3) to satisfy replay protection.
+    // Counter strictly increases on SET_PWD retry (2 -> 3); scooter replies rxCtr=2,
+    // so AUTH resyncs to rxCtr + 1 = 3 (matching ProtocolNinebot.kt).
     assert_eq!(
         scooter.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 4)]
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 3)]
     );
 }
 
@@ -496,6 +497,61 @@ fn set_pwd_retries_keep_pacing_when_rc1_arrives() {
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
     assert_eq!(
         spam.inner.seen_counters,
-        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 5)]
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("auth", 3)]
+    );
+}
+
+#[test]
+fn auth_resyncs_counter_to_set_pwd_rx_ctr_plus_one() {
+    // Reproduces the exact Max G3 18:50:27 -> 18:51:06 scenario:
+    // TX SET_PWD retries push txCtr to 5, scooter replies rc=0 index=1 with rxCtr=2.
+    // Matching ProtocolNinebot.kt, AUTH must go out at ctr=3 (rxCtr + 1), NOT ctr=6.
+    struct LaggedReplyCtr {
+        inner: MockScooter,
+        drops_left: usize,
+    }
+    impl Transport for LaggedReplyCtr {
+        async fn send(&mut self, data: &[u8]) -> Result<(), HandshakeError> {
+            if self.inner.phase == PeerPhase::PreComm {
+                self.inner.handle_tx(data);
+            } else if self.inner.phase == PeerPhase::SetPwd {
+                self.inner.seen_counters.push(("set_pwd", read_wire_counter(data).unwrap_or(0)));
+                if self.drops_left > 0 {
+                    self.drops_left -= 1;
+                } else {
+                    self.inner.crypto.set_key(Some(&self.inner.bt_name), Some(&self.inner.auth));
+                    let (pt, rc) = self.inner.crypto.decrypt(data);
+                    assert_eq!(rc, 0);
+                    self.inner.password.copy_from_slice(&pt[7..23]);
+                    // Force scooter reply counter = 2 (matching real 18:51:06 capture)
+                    self.inner.crypto.set_counter(1);
+                    let ok = device_frame(0x04, CMD_SET_PWD, 0x01, &[]);
+                    self.inner.rx_queue.push_back(self.inner.crypto.encrypt(&ok));
+                    self.inner.phase = PeerPhase::Auth;
+                }
+            } else {
+                self.inner.handle_tx(data);
+            }
+            Ok(())
+        }
+        async fn recv(&mut self, timeout_ms: u32) -> Result<Vec<u8>, HandshakeError> {
+            self.inner.recv(timeout_ms).await
+        }
+        fn is_closed(&self) -> bool { false }
+        fn now_ms(&self) -> i64 { self.inner.time_ms }
+        async fn sleep_ms(&mut self, ms: u32) { self.inner.time_ms += ms as i64; }
+    }
+
+    let mut lagged = LaggedReplyCtr {
+        inner: MockScooter::new("1CGBF2620C0838", None),
+        drops_left: 3,
+    };
+    let mut crypto = NbCrypto::new(FW_DATA);
+    let hs = block_on(handshake(&mut lagged, &mut crypto, "1CGBF2620C0838", None, &HandshakeConfig::default(), &mut |_| {}))
+        .expect("handshake succeeds with resynced AUTH counter");
+    assert_eq!(hs.sn_str, "1CGBF2620C0838");
+    assert_eq!(
+        lagged.inner.seen_counters,
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("set_pwd", 4), ("set_pwd", 5), ("auth", 3)]
     );
 }
