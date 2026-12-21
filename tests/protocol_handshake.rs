@@ -311,7 +311,9 @@ fn full_handshake_ignores_rc1_and_reads_complete_dashboard() {
     assert!(!hs.used_stored_password);
     assert_eq!(hs.sn_str, "1CGBF2620C0838");
     assert_eq!(hs.gen, ProtocolGen::Gen2);
-    assert_eq!(scooter.seen_counters, vec![("pre_comm", 0), ("set_pwd", 2), ("auth", 3)]);
+    // MockScooter emits waiting idx=0 (rxCtr=2) then confirmed idx=1 (rxCtr=3),
+    // so the rewritten handshake sends AUTH at rxCtr + 1 = 4.
+    assert_eq!(scooter.seen_counters, vec![("pre_comm", 0), ("set_pwd", 2), ("auth", 4)]);
 
     let dash = block_on(read_dashboard(
         &mut scooter,
