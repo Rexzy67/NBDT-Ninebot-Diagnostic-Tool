@@ -24,10 +24,11 @@ The current application compiles to **100% client-side Rust + WebAssembly** and 
 | Telemetry & Identity Dashboard | Implemented | Reads 28 registers automatically: serial number, region code, HW ID, part numbers, 6 firmware versions (VCU, MCU, TFT, BLE, BMS1, BMS2), battery/power stats, odometer, temperatures, and fault codes. |
 | Session Key Persistence | Implemented | Optional local pairing key storage (`localStorage`: `nbdt.sessions.v1`, `nbdt.prefs.v4`) plus manual 32-hex / `segway://` import. |
 | Connect Screen Redesign | Implemented | Rebuilt around the NBDTools mark and matte obsidian layout (`DM Sans` + `JetBrains Mono`); prominent model, region, and `KEY SAVED` badges; direct reconnect via `navigator.bluetooth.getDevices()` plus on-demand scanning. |
-| Dashboard Shell & Overview | Implemented | Sidebar navigation (`Overview`, `Toolkit`, `Flash`, `Dashboard`), topbar with diagnostics gear toggle, `DEMO MODE` banner, official transparent scooter renders (Max G3, ZT3 Pro, F3 / F3 Pro), battery bar, firmware table, and expandable **Hardware details** panel with JSON export. |
+| Dashboard Shell & Overview | Implemented | Sidebar navigation (`Overview`, `Toolkit`, `Flash`, `Dashboard`, `Settings`), topbar gear link, `DEMO MODE` banner, official transparent scooter renders (Max G3, ZT3 Pro, F3 / F3 Pro), battery bar, firmware table, and expandable **Hardware details** panel with JSON export. |
+| Extended Hardware Details Read | Implemented | Reads all 10 verified X3 VCU (`0x16`) feature and display registers (`rFunDisplayBool`, `rFunBool`–`rFunBool4`, `rInstumentKey`, `rFunDisplayBool2`–`rFunDisplayBool5`) automatically on connect/refresh or on demand from Hardware details / Settings. |
+| Scooter & Global Settings Page | Implemented | Dedicated Settings page (accessible from the sidebar, topbar gear icon, and Connect screen footer) with scooter actions, per-key and bulk **Clear all remembered pairing codes**, display unit switching (Metric / Imperial), GATT write mode, fragment size, and log redaction preferences. |
 | Encryption2 Auth Flow | Verified (Max G3) | Single-write 29-byte ATT frames (`fragment_size: 512`), chained RX/TX counters, 500 ms repeat cadence, and sibling notify subscriptions matching `g3-connect`. Verified end-to-end on Max G3 (`1CGBF2620C0838`). |
-| Extended Hardware Reads | Planned | Reading board UIDs, `random_register`, and cipher/flash-restriction flags directly over BLE for the Hardware details panel. |
-| Toolkit & Settings Editor | Planned | Read/write toggles, region tools, and configurable parameters matching the official Ninebot app. |
+| Vehicle Write Controls | Planned | Safe read/write toggles (speed limit, cruise control, KERS, auto-lock, tail light, alarm sensitivity) once verified per X3 register. |
 | Firmware Flasher & Repository | Planned | Guided firmware selection and flashing workflow with compatible firmware packages. |
 | Wiki & Guides | In Progress | Header `Troubleshooting & Guides` links to the GitHub Wiki; error-code lookup and hardware tutorials are ongoing. |
 
@@ -43,7 +44,7 @@ The current application compiles to **100% client-side Rust + WebAssembly** and 
 - **Redesigned Connect Screen & Sidebar Dashboard (`src/ui.rs`, `assets/style.css`):**
   - Matte obsidian palette (`#0b0b0c` / `#131315`) with restrained muted-violet accent (`#a78bfa`), `DM Sans` UI typography, `JetBrains Mono` readouts, and smooth fade transitions between pages and tabs.
   - Dynamic `NBDT - <page>` browser titles, footer **Demo mode**, **Privacy Policy**, **Open Source Licenses** (with clickable links), **GitHub**, and **Discord**.
-  - Sidebar dashboard shell (`Overview`, `Toolkit`, `Flash`, `Dashboard`) with per-model official transparent scooter renders, battery-left hero card, clean firmware/identity table, and expandable **Hardware details** panel (`Copy JSON`).
+  - Sidebar dashboard shell (`Overview`, `Toolkit`, `Flash`, `Dashboard`, `Settings`) with per-model official transparent scooter renders, battery-left hero card, clean firmware/identity table, and expandable **Hardware details** panel (`Read extended`, `Copy JSON`) covering the 10 verified X3 `0x16` feature/display registers.
 
 <br />
 
@@ -138,7 +139,7 @@ wasm-bindgen --target web --no-typescript --out-dir dist/pkg target/wasm32-unkno
 cp assets/index.html assets/style.css assets/nbdtools-logo.png assets/nbdtools-mark.png assets/scooter-g3.png assets/scooter-zt3.png assets/scooter-f3.png dist/
 ```
 
-GitHub Pages deploys automatically on pushes to `main` and `beta` via [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
+GitHub Pages deploys automatically from the `main` branch via [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
 
 ---
 

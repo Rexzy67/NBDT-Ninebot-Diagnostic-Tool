@@ -25,7 +25,8 @@ use std::future::Future;
 use crate::boards::{match_model_by_sn, BoardRoles};
 use crate::crypto::{bytes_to_hex_space, generate_password, NbCrypto, FW_DATA};
 use crate::model::{
-    DashboardData, FirmwareVersions, HandshakeEvent, LogLevel, ScooterIdentification, Telemetry,
+    DashboardData, ExtendedHardware, FirmwareVersions, HandshakeEvent, LogLevel,
+    ScooterIdentification, Telemetry,
 };
 use crate::protocol::{
     self, build_auth, build_pre_comm, build_set_pwd, decode_ascii, parse_frame, parse_i16_le,
@@ -1575,5 +1576,67 @@ where
             warn_code,
             status_flags,
         },
+        extended: ExtendedHardware::default(),
+    })
+}
+
+/// Read extended X3 VCU (`0x16`) feature and display registers verified against Max G3 captures.
+/// All reads are non-fatal: unsupported registers return `None` while preserving successful values.
+pub async fn read_extended_hardware<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    roles: &BoardRoles,
+    gen: ProtocolGen,
+    on_event: &mut F,
+) -> Result<ExtendedHardware, HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    const TOTAL: usize = 10;
+    let mut step = 0usize;
+    let mut tick = |field: &'static str, on_event: &mut F| {
+        step += 1;
+        on_event(HandshakeEvent::ReadProgress { field, done: step, total: TOTAL });
+    };
+
+    tick("rFunDisplayBool (0x1B)", on_event);
+    let fun_display_bool = read_u16(transport, crypto, protocol::read_fun_display_bool(roles, gen), "FUN_D1", on_event).await?;
+    tick("rFunBool (0x1D)", on_event);
+    let fun_bool = read_u16(transport, crypto, protocol::read_fun_bool(roles, gen), "FUN_B1", on_event).await?;
+    tick("rFunBool2 (0x1E)", on_event);
+    let fun_bool2 = read_u16(transport, crypto, protocol::read_fun_bool2(roles, gen), "FUN_B2", on_event).await?;
+    tick("rFunBool3 (0x1F)", on_event);
+    let fun_bool3 = read_u16(transport, crypto, protocol::read_fun_bool3(roles, gen), "FUN_B3", on_event).await?;
+    tick("rInstumentKey (0x2E)", on_event);
+    let instrument_key = read_u16(transport, crypto, protocol::read_instrument_key(roles, gen), "INST_K", on_event).await?;
+    tick("rFunBool4 (0x2F)", on_event);
+    let fun_bool4 = read_u16(transport, crypto, protocol::read_fun_bool4(roles, gen), "FUN_B4", on_event).await?;
+    tick("rFunDisplayBool2 (0x30)", on_event);
+    let fun_display_bool2 = read_u16(transport, crypto, protocol::read_fun_display_bool2(roles, gen), "FUN_D2", on_event).await?;
+    tick("rFunDisplayBool3 (0x31)", on_event);
+    let fun_display_bool3 = read_u16(transport, crypto, protocol::read_fun_display_bool3(roles, gen), "FUN_D3", on_event).await?;
+    tick("rFunDisplayBool4 (0x32)", on_event);
+    let fun_display_bool4 = read_u16(transport, crypto, protocol::read_fun_display_bool4(roles, gen), "FUN_D4", on_event).await?;
+    tick("rFunDisplayBool5 (0x33)", on_event);
+    let fun_display_bool5 = read_u16(transport, crypto, protocol::read_fun_display_bool5(roles, gen), "FUN_D5", on_event).await?;
+
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Ok,
+        msg: "Extended hardware feature registers read complete.".into(),
+    });
+
+    Ok(ExtendedHardware {
+        fun_display_bool,
+        fun_bool,
+        fun_bool2,
+        fun_bool3,
+        instrument_key,
+        fun_bool4,
+        fun_display_bool2,
+        fun_display_bool3,
+        fun_display_bool4,
+        fun_display_bool5,
+        ..ExtendedHardware::default()
     })
 }

@@ -13,7 +13,7 @@ pub mod storage;
 #[cfg(target_arch = "wasm32")]
 pub mod ui;
 
-pub const BUILD_VERSION: &str = "2026.12.21-beta11";
+pub const BUILD_VERSION: &str = "1.0.0";
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;

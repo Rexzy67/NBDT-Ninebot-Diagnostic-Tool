@@ -24,15 +24,17 @@ use crate::ble::{
 use crate::boards::{describe_roles, match_model_by_sn, BoardRoles};
 use crate::crypto::{bytes_to_hex, hex_to_bytes, NbCrypto};
 use crate::handshake::{
-    handshake_with_candidates, read_dashboard, HandshakeConfig, HandshakeError,
+    handshake_with_candidates, read_dashboard, read_extended_hardware, HandshakeConfig,
+    HandshakeError, Transport,
 };
 use crate::model::{
-    DashboardData, FirmwareVersions, HandshakeEvent, LogLevel, Prefs, ScooterIdentification,
-    SessionRecord, Telemetry, WriteMode,
+    DashboardData, ExtendedHardware, FirmwareVersions, HandshakeEvent, LogLevel, Prefs,
+    ScooterIdentification, SessionRecord, Telemetry, UnitSystem, WriteMode,
 };
 use crate::protocol::{fmt_version, gear_mode_label, ProtocolGen};
 use crate::storage::{
-    delete_session, list_sessions, load_prefs, load_session, save_prefs, save_session,
+    clear_all_sessions, delete_session, list_sessions, load_prefs, load_session, save_prefs,
+    save_session,
 };
 use crate::BUILD_VERSION;
 
@@ -46,6 +48,7 @@ enum DashTab {
     Toolkit,
     Flash,
     Dashboard,
+    Settings,
 }
 
 impl DashTab {
@@ -55,6 +58,7 @@ impl DashTab {
             DashTab::Toolkit => "Toolkit",
             DashTab::Flash => "Firmware Flash",
             DashTab::Dashboard => "Live Dashboard",
+            DashTab::Settings => "Settings",
         }
     }
 
@@ -68,6 +72,8 @@ impl DashTab {
             (DashTab::Flash, false) => "NBDT - Flash",
             (DashTab::Dashboard, true) => "NBDT - Dashboard (Demo)",
             (DashTab::Dashboard, false) => "NBDT - Dashboard",
+            (DashTab::Settings, true) => "NBDT - Settings (Demo)",
+            (DashTab::Settings, false) => "NBDT - Settings",
         }
     }
 }
@@ -75,6 +81,7 @@ impl DashTab {
 #[derive(Clone)]
 enum Screen {
     Home,
+    Settings,
     Privacy,
     Licenses,
     Busy {
@@ -130,6 +137,25 @@ fn demo_dashboard_data() -> DashboardData {
             warn_code: Some(0),
             status_flags: Some(0x0B41),
         },
+        extended: ExtendedHardware {
+            fun_display_bool: Some(0xE85F),
+            fun_bool: Some(0x9CA6),
+            fun_bool2: Some(0x8181),
+            fun_bool3: Some(0x0A00),
+            instrument_key: Some(0x0004),
+            fun_bool4: Some(0x0010),
+            fun_display_bool2: Some(0x85E0),
+            fun_display_bool3: Some(0xFE9B),
+            fun_display_bool4: Some(0x0040),
+            fun_display_bool5: Some(0x0000),
+            cipher: Some("tea".into()),
+            has_unique_encryption: Some(true),
+            flashing_unrestricted: Some(true),
+            vcu_uid: Some("FF0000000000000000000001".into()),
+            mcu_uid: Some("FF0000000000000000000002".into()),
+            random_register: Some("6366772E7368".into()),
+            captured_at: Some("Demo sample".into()),
+        },
     }
 }
 
@@ -157,6 +183,8 @@ struct AppState {
     busy_op: bool,
     diagnostics_open: bool,
     hw_details_open: bool,
+    confirm_clear_keys: bool,
+    settings_notice: Option<String>,
 }
 
 impl AppState {
@@ -177,6 +205,8 @@ impl AppState {
             busy_op: false,
             diagnostics_open: false,
             hw_details_open: false,
+            confirm_clear_keys: false,
+            settings_notice: None,
         }
     }
 
@@ -317,6 +347,7 @@ const SVG_FLASK: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stro
 fn screen_title(screen: &Screen, dash_tab: DashTab) -> &'static str {
     match screen {
         Screen::Home => "NBDT - Connect",
+        Screen::Settings => "NBDT - Settings",
         Screen::Privacy => "NBDT - Privacy Policy",
         Screen::Licenses => "NBDT - Open Source Licenses",
         Screen::Busy { .. } => "NBDT - Connecting",
@@ -338,7 +369,11 @@ fn switch_dash_tab(root: &Element, state: &Rc<RefCell<AppState>>, next: DashTab)
             render(&r, &st_rc);
         });
     } else {
-        state.borrow_mut().dash_tab = next;
+        let mut st = state.borrow_mut();
+        st.dash_tab = next;
+        st.confirm_clear_keys = false;
+        st.settings_notice = None;
+        drop(st);
         render(root, state);
     }
 }
@@ -351,10 +386,16 @@ fn navigate(root: &Element, state: &Rc<RefCell<AppState>>, next: Screen) {
         spawn_local(async move {
             crate::ble::sleep_ms(115).await;
             st_rc.borrow_mut().screen = next;
+            st_rc.borrow_mut().confirm_clear_keys = false;
+            st_rc.borrow_mut().settings_notice = None;
             render(&r, &st_rc);
         });
     } else {
-        state.borrow_mut().screen = next;
+        let mut st = state.borrow_mut();
+        st.screen = next;
+        st.confirm_clear_keys = false;
+        st.settings_notice = None;
+        drop(st);
         render(root, state);
     }
 }
@@ -764,7 +805,26 @@ async fn connect_with_device(
     };
 
     match dash_res {
-        Ok(data) => {
+        Ok(mut data) => {
+            if state.borrow().prefs.auto_read_extended {
+                let mut emit = |ev: HandshakeEvent| {
+                    handle_event(&root, &state, ev);
+                };
+                match read_extended_hardware(&mut transport, &mut crypto, &roles, hs.gen, &mut emit)
+                    .await
+                {
+                    Ok(mut ext) => {
+                        ext.captured_at = Some(now_label());
+                        data.extended = ext;
+                    }
+                    Err(e) => {
+                        state.borrow_mut().push_log(
+                            LogLevel::Warn,
+                            format!("Extended hardware read skipped: {e}"),
+                        );
+                    }
+                }
+            }
             let mut st = state.borrow_mut();
             st.active_cancel = None;
             st.active_gatt = None;
@@ -798,7 +858,7 @@ async fn connect_with_device(
 }
 
 fn start_refresh_flow(root: Element, state: Rc<RefCell<AppState>>) {
-    let conn_opt = {
+    let (conn_opt, prev_ext, auto_ext) = {
         let mut st = state.borrow_mut();
         if st.busy_op {
             return;
@@ -806,9 +866,13 @@ fn start_refresh_flow(root: Element, state: Rc<RefCell<AppState>>) {
         let Some(conn) = st.conn.take() else {
             return;
         };
+        let prev_ext = match &st.screen {
+            Screen::Dashboard { data, .. } => data.extended.clone(),
+            _ => ExtendedHardware::default(),
+        };
         st.busy_op = true;
         st.error = None;
-        conn
+        (conn, prev_ext, st.prefs.auto_read_extended)
     };
     render(&root, &state);
 
@@ -830,10 +894,31 @@ fn start_refresh_flow(root: Element, state: Rc<RefCell<AppState>>) {
             )
             .await
         };
-        let mut st = state.borrow_mut();
-        st.busy_op = false;
         match res {
-            Ok(data) => {
+            Ok(mut data) => {
+                if auto_ext {
+                    let mut emit = |ev: HandshakeEvent| {
+                        handle_event(&root, &state, ev);
+                    };
+                    if let Ok(mut ext) = read_extended_hardware(
+                        &mut conn.transport,
+                        &mut conn.crypto,
+                        &conn.roles,
+                        conn.gen,
+                        &mut emit,
+                    )
+                    .await
+                    {
+                        ext.captured_at = Some(now_label());
+                        data.extended = ext;
+                    } else {
+                        data.extended = prev_ext;
+                    }
+                } else {
+                    data.extended = prev_ext;
+                }
+                let mut st = state.borrow_mut();
+                st.busy_op = false;
                 st.conn = Some(conn);
                 st.screen = Screen::Dashboard { data, is_demo: false };
                 st.push_log(LogLevel::Ok, "Dashboard refreshed.".into());
@@ -841,9 +926,70 @@ fn start_refresh_flow(root: Element, state: Rc<RefCell<AppState>>) {
             Err(e) => {
                 let msg = e.to_string();
                 conn.transport.disconnect();
+                let mut st = state.borrow_mut();
+                st.busy_op = false;
                 st.screen = Screen::Home;
                 st.error = Some(msg.clone());
                 st.push_log(LogLevel::Error, format!("Refresh failed: {msg}"));
+            }
+        }
+        render(&root, &state);
+    });
+}
+
+fn start_extended_read_flow(root: Element, state: Rc<RefCell<AppState>>) {
+    let conn_opt = {
+        let mut st = state.borrow_mut();
+        if st.busy_op {
+            return;
+        }
+        let Some(conn) = st.conn.take() else {
+            return;
+        };
+        st.busy_op = true;
+        st.settings_notice = None;
+        conn
+    };
+    render(&root, &state);
+
+    spawn_local(async move {
+        let mut conn = conn_opt;
+        let res = {
+            let mut emit = |ev: HandshakeEvent| {
+                handle_event(&root, &state, ev);
+            };
+            read_extended_hardware(
+                &mut conn.transport,
+                &mut conn.crypto,
+                &conn.roles,
+                conn.gen,
+                &mut emit,
+            )
+            .await
+        };
+        let mut st = state.borrow_mut();
+        st.busy_op = false;
+        match res {
+            Ok(mut ext) => {
+                ext.captured_at = Some(now_label());
+                if let Screen::Dashboard { data, .. } = &mut st.screen {
+                    data.extended = ext;
+                }
+                st.conn = Some(conn);
+                st.settings_notice = Some("Extended hardware registers updated from scooter.".into());
+                st.push_log(LogLevel::Ok, "Extended hardware details refreshed.".into());
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if conn.transport.is_closed() {
+                    conn.transport.disconnect();
+                    st.screen = Screen::Home;
+                    st.error = Some(msg.clone());
+                } else {
+                    st.conn = Some(conn);
+                    st.settings_notice = Some(format!("Extended read failed: {msg}"));
+                }
+                st.push_log(LogLevel::Error, format!("Extended read failed: {msg}"));
             }
         }
         drop(st);
@@ -1002,6 +1148,7 @@ fn render(root: &Element, state: &Rc<RefCell<AppState>>) {
 
     match screen {
         Screen::Home => append(&view, &render_connect_screen(root, state)),
+        Screen::Settings => append(&view, &render_standalone_settings_screen(root, state)),
         Screen::Privacy => append(&view, &render_privacy_screen(root, state)),
         Screen::Licenses => append(&view, &render_licenses_screen(root, state)),
         Screen::Busy {
@@ -1644,6 +1791,7 @@ fn render_dashboard_shell(
         (DashTab::Toolkit, SVG_WRENCH, "Toolkit"),
         (DashTab::Flash, SVG_BOLT, "Flash"),
         (DashTab::Dashboard, SVG_GAUGE, "Dashboard"),
+        (DashTab::Settings, SVG_GEAR, "Settings"),
     ] {
         let cls = if tab == item_tab { "nav-item active" } else { "nav-item" };
         let t_root = root.clone();
@@ -1704,17 +1852,14 @@ fn render_dashboard_shell(
 
     let g_root = root.clone();
     let g_state = Rc::clone(state);
-    let gear_cls = if diagnostics_open { "icon-btn active" } else { "icon-btn" };
+    let gear_cls = if tab == DashTab::Settings { "icon-btn active" } else { "icon-btn" };
     let gear_btn: HtmlButtonElement = el("button", gear_cls).dyn_into().expect("button");
     gear_btn.set_type("button");
-    let _ = gear_btn.set_attribute("title", "Advanced & Diagnostics");
-    let _ = gear_btn.set_attribute("aria-label", "Advanced & Diagnostics");
+    let _ = gear_btn.set_attribute("title", "Settings");
+    let _ = gear_btn.set_attribute("aria-label", "Settings");
     append(&gear_btn, &svg_el("", SVG_GEAR));
     let g_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-        let mut st = g_state.borrow_mut();
-        st.diagnostics_open = !st.diagnostics_open;
-        drop(st);
-        render(&g_root, &g_state);
+        switch_dash_tab(&g_root, &g_state, DashTab::Settings);
     });
     let _ = gear_btn.add_event_listener_with_callback("click", g_cb.as_ref().unchecked_ref());
     g_cb.forget();
@@ -1753,7 +1898,7 @@ fn render_dashboard_shell(
             &view,
             &render_placeholder_tab(
                 "Toolkit",
-                "Device utilities, region configuration, and diagnostic commands for X3-series scooters are planned for an upcoming beta build.",
+                "Device utilities, region configuration, and diagnostic commands for X3-series scooters are planned for an upcoming release.",
             ),
         ),
         DashTab::Flash => append(
@@ -1763,7 +1908,8 @@ fn render_dashboard_shell(
                 "Firmware flashing is not enabled yet. Read-only inspection and live telemetry are available in Overview and Dashboard.",
             ),
         ),
-        DashTab::Dashboard => append(&view, &render_dashboard_tab(data)),
+        DashTab::Dashboard => append(&view, &render_dashboard_tab(data, state.borrow().prefs.unit_system)),
+        DashTab::Settings => append(&view, &render_settings_view(root, state, Some((data, is_demo)))),
     }
     append(&content, &view);
 
@@ -1903,14 +2049,15 @@ fn render_overview_tab(
     append(&wrap, &grid);
 
     if hw_open {
-        append(&wrap, &render_hardware_details_panel(data, is_demo));
+        append(&wrap, &render_hardware_details_panel(root, state, data, is_demo));
     }
 
     wrap
 }
 
-fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element {
+fn build_hw_details_json(data: &DashboardData) -> String {
     let ident = &data.ident;
+    let ext = &data.extended;
     let model = ident.model.as_ref();
     let model_slug = match model.map(|m| m.hw_id) {
         Some(256) => "zt3",
@@ -1930,26 +2077,132 @@ fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element
     let bms_ver = fmt_version(ident.versions.bms1);
     let bms2_ver = fmt_version(ident.versions.bms2);
 
-    let vcu_uid = if is_demo { "FF0000000000000000000001" } else { "Not read" };
-    let mcu_uid = if is_demo { "FF0000000000000000000002" } else { "Not read" };
-    let rand_reg = if is_demo { "6366772E7368" } else { "Not read" };
-    let unique_enc = if is_demo { "true" } else { "unknown" };
-    let unrestricted = if is_demo { "true" } else { "unknown" };
+    let json_opt_str = |o: Option<&str>| match o {
+        Some(s) => format!("\"{s}\""),
+        None => "null".into(),
+    };
+    let json_opt_bool = |o: Option<bool>| match o {
+        Some(b) => b.to_string(),
+        None => "null".into(),
+    };
+    let json_opt_hex = |o: Option<u16>| match o {
+        Some(v) => format!("\"0x{v:04X}\""),
+        None => "null".into(),
+    };
 
-    let json_text = format!(
-        "{{\n  \"model\": \"{model_slug}\",\n  \"devices\": {{\n    \"vcu\": {{\n      \"board\": \"{vcu_board}\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": {unique_enc},\n      \"flashing_unrestricted\": {unrestricted},\n      \"uid\": \"{vcu_uid}\",\n      \"firmware_version\": \"{vcu_ver}\",\n      \"serial_number\": \"{sn_display}\",\n      \"random_register\": \"{rand_reg}\"\n    }},\n    \"mcu\": {{\n      \"board\": \"x3_MCU_AT32\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": {unique_enc},\n      \"flashing_unrestricted\": {unrestricted},\n      \"uid\": \"{mcu_uid}\",\n      \"firmware_version\": \"{mcu_ver}\",\n      \"random_register\": \"{rand_reg}\"\n    }},\n    \"ble\": {{\n      \"board\": \"{ble_board}\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": false,\n      \"flashing_unrestricted\": {unrestricted},\n      \"firmware_version\": \"{ble_ver}\"\n    }},\n    \"bms\": {{\n      \"board\": \"x3_BMS\",\n      \"cipher\": \"tea\",\n      \"has_unique_encryption\": false,\n      \"flashing_unrestricted\": {unrestricted},\n      \"firmware_version\": \"{bms_ver}\"\n    }},\n    \"bms_hw\": {{\n      \"firmware_version\": \"{bms2_ver}\"\n    }},\n    \"bms_fw\": {{\n      \"firmware_version\": \"{bms_ver}\"\n    }}\n  }}\n}}"
-    );
+    format!(
+        "{{\n  \"model\": \"{model_slug}\",\n  \"devices\": {{\n    \"vcu\": {{\n      \"board\": \"{vcu_board}\",\n      \"cipher\": {},\n      \"has_unique_encryption\": {},\n      \"flashing_unrestricted\": {},\n      \"uid\": {},\n      \"firmware_version\": \"{vcu_ver}\",\n      \"serial_number\": \"{sn_display}\",\n      \"part_number\": {},\n      \"random_register\": {}\n    }},\n    \"mcu\": {{\n      \"board\": \"x3_MCU_AT32\",\n      \"cipher\": {},\n      \"has_unique_encryption\": {},\n      \"flashing_unrestricted\": {},\n      \"uid\": {},\n      \"firmware_version\": \"{mcu_ver}\",\n      \"part_number\": {},\n      \"random_register\": {}\n    }},\n    \"ble\": {{\n      \"board\": \"{ble_board}\",\n      \"cipher\": {},\n      \"has_unique_encryption\": false,\n      \"flashing_unrestricted\": {},\n      \"firmware_version\": \"{ble_ver}\"\n    }},\n    \"bms\": {{\n      \"board\": \"x3_BMS\",\n      \"cipher\": {},\n      \"has_unique_encryption\": false,\n      \"flashing_unrestricted\": {},\n      \"firmware_version\": \"{bms_ver}\",\n      \"battery_serial\": {}\n    }},\n    \"bms_hw\": {{\n      \"firmware_version\": \"{bms2_ver}\"\n    }},\n    \"bms_fw\": {{\n      \"firmware_version\": \"{bms_ver}\"\n    }}\n  }},\n  \"extended_registers\": {{\n    \"rFunDisplayBool\": {},\n    \"rFunBool\": {},\n    \"rFunBool2\": {},\n    \"rFunBool3\": {},\n    \"rInstumentKey\": {},\n    \"rFunBool4\": {},\n    \"rFunDisplayBool2\": {},\n    \"rFunDisplayBool3\": {},\n    \"rFunDisplayBool4\": {},\n    \"rFunDisplayBool5\": {}\n  }}\n}}",
+        json_opt_str(ext.cipher.as_deref()),
+        json_opt_bool(ext.has_unique_encryption),
+        json_opt_bool(ext.flashing_unrestricted),
+        json_opt_str(ext.vcu_uid.as_deref()),
+        json_opt_str(ident.vcu_part_number.as_deref()),
+        json_opt_str(ext.random_register.as_deref()),
+        json_opt_str(ext.cipher.as_deref()),
+        json_opt_bool(ext.has_unique_encryption),
+        json_opt_bool(ext.flashing_unrestricted),
+        json_opt_str(ext.mcu_uid.as_deref()),
+        json_opt_str(ident.mcu_part_number.as_deref()),
+        json_opt_str(ext.random_register.as_deref()),
+        json_opt_str(ext.cipher.as_deref()),
+        json_opt_bool(ext.flashing_unrestricted),
+        json_opt_str(ext.cipher.as_deref()),
+        json_opt_bool(ext.flashing_unrestricted),
+        json_opt_str(ident.battery_serial.as_deref()),
+        json_opt_hex(ext.fun_display_bool),
+        json_opt_hex(ext.fun_bool),
+        json_opt_hex(ext.fun_bool2),
+        json_opt_hex(ext.fun_bool3),
+        json_opt_hex(ext.instrument_key),
+        json_opt_hex(ext.fun_bool4),
+        json_opt_hex(ext.fun_display_bool2),
+        json_opt_hex(ext.fun_display_bool3),
+        json_opt_hex(ext.fun_display_bool4),
+        json_opt_hex(ext.fun_display_bool5),
+    )
+}
+
+fn render_hardware_details_panel(
+    root: &Element,
+    state: &Rc<RefCell<AppState>>,
+    data: &DashboardData,
+    is_demo: bool,
+) -> Element {
+    let ident = &data.ident;
+    let ext = &data.extended;
+    let model = ident.model.as_ref();
+    let model_slug = match model.map(|m| m.hw_id) {
+        Some(256) => "zt3",
+        Some(259) => "f3",
+        _ => "g3",
+    };
+    let sn_display = if ident.serial_number.is_empty() {
+        data.bt_name.clone()
+    } else {
+        ident.serial_number.clone()
+    };
+    let vcu_board = format!("{model_slug}_VCU_AT32");
+    let ble_board = format!("{model_slug}_BLE");
+    let vcu_ver = fmt_version(ident.versions.vcu);
+    let mcu_ver = fmt_version(ident.versions.mcu);
+    let ble_ver = fmt_version(ident.versions.ble);
+    let bms_ver = fmt_version(ident.versions.bms1);
+    let bms2_ver = fmt_version(ident.versions.bms2);
+
+    let cipher_txt = ext.cipher.as_deref().unwrap_or("Not exposed");
+    let vcu_uid = ext.vcu_uid.as_deref().unwrap_or("Not exposed");
+    let mcu_uid = ext.mcu_uid.as_deref().unwrap_or("Not exposed");
+    let rand_reg = ext.random_register.as_deref().unwrap_or("Not exposed");
+    let unique_enc = match ext.has_unique_encryption {
+        Some(true) => ("true", Some("ok")),
+        Some(false) => ("false", None),
+        None => ("unknown", Some("warn")),
+    };
+    let unrestricted = match ext.flashing_unrestricted {
+        Some(true) => ("true", Some("ok")),
+        Some(false) => ("false", Some("warn")),
+        None => ("unknown", Some("warn")),
+    };
+
+    let json_text = build_hw_details_json(data);
 
     let panel = el("section", "hw-details-panel");
     let head = el("div", "hw-details-head");
-    append(&head, &text_el("h3", "hw-details-title", "Hardware details"));
+    let title_grp = el("div", "");
+    append(&title_grp, &text_el("h3", "hw-details-title", "Hardware details"));
+    if let Some(ts) = &ext.captured_at {
+        append(
+            &title_grp,
+            &text_el("div", "settings-row-desc", &format!("Extended registers updated: {ts}")),
+        );
+    }
+    append(&head, &title_grp);
+
+    let head_acts = el("div", "hw-head-actions");
+    if !is_demo {
+        let busy = state.borrow().busy_op;
+        let r_root = root.clone();
+        let r_state = Rc::clone(state);
+        let read_btn = button(
+            if busy { "Reading…" } else { "Read extended" },
+            "btn btn-sm",
+            move || {
+                start_extended_read_flow(r_root.clone(), Rc::clone(&r_state));
+            },
+        );
+        if busy {
+            read_btn.set_disabled(true);
+        }
+        append(&head_acts, &read_btn);
+    }
     let copy_json = json_text.clone();
     append(
-        &head,
+        &head_acts,
         &button("Copy JSON", "btn btn-sm btn-ghost", move || {
             copy_to_clipboard(copy_json.clone())
         }),
     );
+    append(&head, &head_acts);
     append(&panel, &head);
 
     let cards = el("div", "hw-devices-grid");
@@ -1959,9 +2212,9 @@ fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element
             "VCU",
             &[
                 ("board", vcu_board.as_str(), None),
-                ("cipher", "tea", None),
-                ("unique_enc", unique_enc, Some(if is_demo { "ok" } else { "warn" })),
-                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("cipher", cipher_txt, None),
+                ("unique_enc", unique_enc.0, unique_enc.1),
+                ("unrestricted", unrestricted.0, unrestricted.1),
                 ("uid", vcu_uid, None),
                 ("firmware", vcu_ver.as_str(), None),
                 ("serial", sn_display.as_str(), None),
@@ -1975,9 +2228,9 @@ fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element
             "MCU",
             &[
                 ("board", "x3_MCU_AT32", None),
-                ("cipher", "tea", None),
-                ("unique_enc", unique_enc, Some(if is_demo { "ok" } else { "warn" })),
-                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("cipher", cipher_txt, None),
+                ("unique_enc", unique_enc.0, unique_enc.1),
+                ("unrestricted", unrestricted.0, unrestricted.1),
                 ("uid", mcu_uid, None),
                 ("firmware", mcu_ver.as_str(), None),
                 ("random_reg", rand_reg, None),
@@ -1990,9 +2243,9 @@ fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element
             "BLE",
             &[
                 ("board", ble_board.as_str(), None),
-                ("cipher", "tea", None),
+                ("cipher", cipher_txt, None),
                 ("unique_enc", "false", None),
-                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("unrestricted", unrestricted.0, unrestricted.1),
                 ("firmware", ble_ver.as_str(), None),
             ],
         ),
@@ -2003,9 +2256,9 @@ fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element
             "BMS",
             &[
                 ("board", "x3_BMS", None),
-                ("cipher", "tea", None),
+                ("cipher", cipher_txt, None),
                 ("unique_enc", "false", None),
-                ("unrestricted", unrestricted, Some(if is_demo { "ok" } else { "warn" })),
+                ("unrestricted", unrestricted.0, unrestricted.1),
                 ("firmware", bms_ver.as_str(), None),
                 ("bms_hw", bms2_ver.as_str(), None),
                 ("bms_fw", bms_ver.as_str(), None),
@@ -2027,6 +2280,40 @@ fn render_hardware_details_panel(data: &DashboardData, is_demo: bool) -> Element
             ],
         ),
     );
+
+    let fmt_reg = |v: Option<u16>| match v {
+        Some(n) => format!("0x{n:04X} ({n})"),
+        None => "—".into(),
+    };
+    let r_disp1 = fmt_reg(ext.fun_display_bool);
+    let r_fun1 = fmt_reg(ext.fun_bool);
+    let r_fun2 = fmt_reg(ext.fun_bool2);
+    let r_fun3 = fmt_reg(ext.fun_bool3);
+    let r_inst = fmt_reg(ext.instrument_key);
+    let r_fun4 = fmt_reg(ext.fun_bool4);
+    let r_disp2 = fmt_reg(ext.fun_display_bool2);
+    let r_disp3 = fmt_reg(ext.fun_display_bool3);
+    let r_disp4 = fmt_reg(ext.fun_display_bool4);
+    let r_disp5 = fmt_reg(ext.fun_display_bool5);
+    append(
+        &cards,
+        &hw_device_card(
+            "FEATURE REGISTERS (0x16)",
+            &[
+                ("rFunDisplayBool", r_disp1.as_str(), None),
+                ("rFunBool", r_fun1.as_str(), None),
+                ("rFunBool2", r_fun2.as_str(), None),
+                ("rFunBool3", r_fun3.as_str(), None),
+                ("rInstumentKey", r_inst.as_str(), None),
+                ("rFunBool4", r_fun4.as_str(), None),
+                ("rFunDisplayBool2", r_disp2.as_str(), None),
+                ("rFunDisplayBool3", r_disp3.as_str(), None),
+                ("rFunDisplayBool4", r_disp4.as_str(), None),
+                ("rFunDisplayBool5", r_disp5.as_str(), None),
+            ],
+        ),
+    );
+
     append(&panel, &cards);
     panel
 }
@@ -2063,9 +2350,564 @@ fn render_placeholder_tab(title: &str, body: &str) -> Element {
     panel
 }
 
-fn render_dashboard_tab(data: &DashboardData) -> Element {
+fn render_standalone_settings_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
+    let wrap = el("div", "");
+    let heading = el("div", "connect-heading");
+    append(&heading, &text_el("h1", "page-title", "Settings"));
+    append(
+        &heading,
+        &text_el(
+            "p",
+            "page-sub",
+            "Manage global preferences, Bluetooth transport options, and saved pairing keys.",
+        ),
+    );
+    append(&wrap, &heading);
+    append(&wrap, &render_settings_view(root, state, None));
+
+    let back_row = el("div", "list-foot-note");
+    let b_root = root.clone();
+    let b_state = Rc::clone(state);
+    append(
+        &back_row,
+        &button("Back to Connect screen", "btn btn-sm", move || {
+            navigate(&b_root, &b_state, Screen::Home);
+        }),
+    );
+    append(&wrap, &back_row);
+    wrap
+}
+
+fn render_settings_view(
+    root: &Element,
+    state: &Rc<RefCell<AppState>>,
+    active: Option<(&DashboardData, bool)>,
+) -> Element {
+    let stack = el("div", "settings-stack");
+    let (prefs, notice, confirm_clear, busy, diag_open) = {
+        let st = state.borrow();
+        (
+            st.prefs.clone(),
+            st.settings_notice.clone(),
+            st.confirm_clear_keys,
+            st.busy_op,
+            st.diagnostics_open,
+        )
+    };
+
+    if let Some(msg) = notice {
+        append(&stack, &text_el("div", "settings-notice", &msg));
+    }
+
+    // 1. Scooter-specific settings (only when connected or in Demo mode)
+    if let Some((data, is_demo)) = active {
+        let card = el("section", "settings-card");
+        let head = el("div", "settings-card-head");
+        let head_l = el("div", "");
+        append(&head_l, &text_el("h2", "settings-card-title", "Scooter Settings"));
+        let model_label = data
+            .ident
+            .model
+            .as_ref()
+            .map(|m| format!("Ninebot {} · {} · {}", m.model, m.region, data.ident.serial_number))
+            .unwrap_or_else(|| data.bt_name.clone());
+        append(&head_l, &text_el("p", "settings-card-sub", &model_label));
+        append(&head, &head_l);
+        if is_demo {
+            append(&head, &text_el("span", "demo-tag", "DEMO"));
+        }
+        append(&card, &head);
+
+        let acts = el("div", "settings-actions");
+        if !is_demo {
+            let r_root = root.clone();
+            let r_state = Rc::clone(state);
+            let refresh_btn = button(
+                if busy { "Reading…" } else { "Refresh telemetry" },
+                "btn btn-sm",
+                move || {
+                    start_refresh_flow(r_root.clone(), Rc::clone(&r_state));
+                },
+            );
+            if busy {
+                refresh_btn.set_disabled(true);
+            }
+            append(&acts, &refresh_btn);
+
+            let e_root = root.clone();
+            let e_state = Rc::clone(state);
+            let ext_btn = button(
+                if busy { "Reading…" } else { "Read extended details" },
+                "btn btn-sm",
+                move || {
+                    start_extended_read_flow(e_root.clone(), Rc::clone(&e_state));
+                },
+            );
+            if busy {
+                ext_btn.set_disabled(true);
+            }
+            append(&acts, &ext_btn);
+        }
+
+        let sn_copy = if data.ident.serial_number.is_empty() {
+            data.bt_name.clone()
+        } else {
+            data.ident.serial_number.clone()
+        };
+        append(
+            &acts,
+            &button("Copy serial number", "btn btn-sm btn-ghost", move || {
+                copy_to_clipboard(sn_copy.clone())
+            }),
+        );
+
+        let hw_json = build_hw_details_json(data);
+        append(
+            &acts,
+            &button("Copy hardware JSON", "btn btn-sm btn-ghost", move || {
+                copy_to_clipboard(hw_json.clone())
+            }),
+        );
+
+        if !is_demo {
+            let bt_name = data.bt_name.clone();
+            let f_root = root.clone();
+            let f_state = Rc::clone(state);
+            append(
+                &acts,
+                &button("Forget this scooter's key", "btn btn-sm btn-danger", move || {
+                    delete_session(&bt_name);
+                    f_state.borrow_mut().settings_notice =
+                        Some(format!("Cleared saved pairing key for {bt_name}."));
+                    render(&f_root, &f_state);
+                }),
+            );
+        }
+        append(&card, &acts);
+
+        let row = el("div", "settings-row");
+        let info = el("div", "settings-row-info");
+        append(&info, &text_el("span", "settings-row-label", "Vehicle write controls (planned)"));
+        append(
+            &info,
+            &text_el(
+                "span",
+                "settings-row-desc",
+                "Write commands are kept disabled until each X3 register is verified on hardware.",
+            ),
+        );
+        append(&row, &info);
+        append(&card, &row);
+
+        let chips = el("div", "planned-chips");
+        for lbl in [
+            "Speed limit",
+            "Cruise control",
+            "Energy recovery (KERS)",
+            "Auto-lock timer",
+            "Tail light mode",
+            "Alarm sensitivity",
+        ] {
+            append(&chips, &text_el("span", "planned-chip", lbl));
+        }
+        append(&card, &chips);
+        append(&stack, &card);
+    }
+
+    // 2. Global App Settings
+    let g_card = el("section", "settings-card");
+    let g_head = el("div", "settings-card-head");
+    let g_hl = el("div", "");
+    append(&g_hl, &text_el("h2", "settings-card-title", "Global Settings"));
+    append(
+        &g_hl,
+        &text_el("p", "settings-card-sub", "Stored locally in your browser (localStorage)."),
+    );
+    append(&g_head, &g_hl);
+    append(&g_card, &g_head);
+
+    // Remember pairing keys
+    append(
+        &g_card,
+        &settings_toggle_row(
+            "Remember pairing keys",
+            "Save generated keys locally so you can reconnect without tapping the power button.",
+            prefs.remember_password,
+            {
+                let st_rc = Rc::clone(state);
+                move |checked| {
+                    let mut st = st_rc.borrow_mut();
+                    st.prefs.remember_password = checked;
+                    save_prefs(&st.prefs);
+                }
+            },
+        ),
+    );
+
+    // Auto-read extended hardware details
+    append(
+        &g_card,
+        &settings_toggle_row(
+            "Auto-read extended hardware details",
+            "Read the 10 verified X3 VCU (0x16) feature and display registers on connect and refresh.",
+            prefs.auto_read_extended,
+            {
+                let st_rc = Rc::clone(state);
+                move |checked| {
+                    let mut st = st_rc.borrow_mut();
+                    st.prefs.auto_read_extended = checked;
+                    save_prefs(&st.prefs);
+                }
+            },
+        ),
+    );
+
+    // Redact sensitive fields in copied logs
+    append(
+        &g_card,
+        &settings_toggle_row(
+            "Redact keys in exported logs",
+            "Keep auth challenges and saved pairing keys scrubbed when copying diagnostic logs.",
+            prefs.redact_logs,
+            {
+                let st_rc = Rc::clone(state);
+                move |checked| {
+                    let mut st = st_rc.borrow_mut();
+                    st.prefs.redact_logs = checked;
+                    save_prefs(&st.prefs);
+                }
+            },
+        ),
+    );
+
+    // Display units
+    {
+        let row = el("div", "settings-row");
+        let info = el("div", "settings-row-info");
+        append(&info, &text_el("span", "settings-row-label", "Display units"));
+        append(&info, &text_el("span", "settings-row-desc", "Convert speeds, range, odometer, and temperatures."));
+        append(&row, &info);
+        let ctrl = el("div", "settings-row-ctrl");
+        let sel: HtmlSelectElement = el("select", "select-input settings-select").dyn_into().expect("select");
+        for (val, lbl) in [("metric", "Metric (km, °C)"), ("imperial", "Imperial (mi, °F)")] {
+            let opt = el("option", "");
+            let _ = opt.set_attribute("value", val);
+            opt.set_text_content(Some(lbl));
+            if (val == "metric" && prefs.unit_system == UnitSystem::Metric)
+                || (val == "imperial" && prefs.unit_system == UnitSystem::Imperial)
+            {
+                let _ = opt.set_attribute("selected", "");
+            }
+            append(&sel, &opt);
+        }
+        let u_root = root.clone();
+        let u_state = Rc::clone(state);
+        let sel_c = sel.clone();
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+            let mut st = u_state.borrow_mut();
+            st.prefs.unit_system = if sel_c.value() == "imperial" {
+                UnitSystem::Imperial
+            } else {
+                UnitSystem::Metric
+            };
+            save_prefs(&st.prefs);
+            drop(st);
+            render(&u_root, &u_state);
+        });
+        let _ = sel.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+        cb.forget();
+        append(&ctrl, &sel);
+        append(&row, &ctrl);
+        append(&g_card, &row);
+    }
+
+    // GATT write mode
+    {
+        let row = el("div", "settings-row");
+        let info = el("div", "settings-row-info");
+        append(&info, &text_el("span", "settings-row-label", "GATT write mode"));
+        append(&info, &text_el("span", "settings-row-desc", "Default Auto matches the official Segway app."));
+        append(&row, &info);
+        let ctrl = el("div", "settings-row-ctrl");
+        let sel: HtmlSelectElement = el("select", "select-input settings-select").dyn_into().expect("select");
+        for (val, lbl) in [
+            ("auto", "Auto (no response)"),
+            ("withResponse", "With response"),
+            ("withoutResponse", "Without response"),
+        ] {
+            let opt = el("option", "");
+            let _ = opt.set_attribute("value", val);
+            opt.set_text_content(Some(lbl));
+            let selected = matches!(
+                (val, prefs.write_mode),
+                ("auto", WriteMode::Auto)
+                    | ("withResponse", WriteMode::WithResponse)
+                    | ("withoutResponse", WriteMode::WithoutResponse)
+            );
+            if selected {
+                let _ = opt.set_attribute("selected", "");
+            }
+            append(&sel, &opt);
+        }
+        let m_state = Rc::clone(state);
+        let sel_c = sel.clone();
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+            let mut st = m_state.borrow_mut();
+            st.prefs.write_mode = match sel_c.value().as_str() {
+                "withResponse" => WriteMode::WithResponse,
+                "withoutResponse" => WriteMode::WithoutResponse,
+                _ => WriteMode::Auto,
+            };
+            save_prefs(&st.prefs);
+        });
+        let _ = sel.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+        cb.forget();
+        append(&ctrl, &sel);
+        append(&row, &ctrl);
+        append(&g_card, &row);
+    }
+
+    // Fragment size
+    {
+        let row = el("div", "settings-row");
+        let info = el("div", "settings-row-info");
+        append(&info, &text_el("span", "settings-row-label", "ATT fragment size"));
+        append(&info, &text_el("span", "settings-row-desc", "512 bytes sends handshake frames in one write (recommended)."));
+        append(&row, &info);
+        let ctrl = el("div", "settings-row-ctrl");
+        let sel: HtmlSelectElement = el("select", "select-input settings-select").dyn_into().expect("select");
+        for (val, lbl) in [
+            (512usize, "512 bytes (Single write)"),
+            (64usize, "64 bytes"),
+            (20usize, "20 bytes (Legacy)"),
+        ] {
+            let opt = el("option", "");
+            let _ = opt.set_attribute("value", &val.to_string());
+            opt.set_text_content(Some(lbl));
+            if prefs.fragment_size == val {
+                let _ = opt.set_attribute("selected", "");
+            }
+            append(&sel, &opt);
+        }
+        let f_state = Rc::clone(state);
+        let sel_c = sel.clone();
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+            if let Ok(n) = sel_c.value().parse::<usize>() {
+                let mut st = f_state.borrow_mut();
+                st.prefs.fragment_size = n;
+                save_prefs(&st.prefs);
+            }
+        });
+        let _ = sel.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+        cb.forget();
+        append(&ctrl, &sel);
+        append(&row, &ctrl);
+        append(&g_card, &row);
+    }
+
+    // Utility buttons
+    let util_row = el("div", "settings-actions");
+    let d_root = root.clone();
+    let d_state = Rc::clone(state);
+    append(
+        &util_row,
+        &button(
+            if diag_open { "Hide diagnostics drawer" } else { "Open diagnostics drawer" },
+            "btn btn-sm btn-ghost",
+            move || {
+                let mut st = d_state.borrow_mut();
+                st.diagnostics_open = !st.diagnostics_open;
+                drop(st);
+                render(&d_root, &d_state);
+            },
+        ),
+    );
+    let rs_root = root.clone();
+    let rs_state = Rc::clone(state);
+    append(
+        &util_row,
+        &button("Reset preferences to defaults", "btn btn-sm btn-ghost", move || {
+            let mut st = rs_state.borrow_mut();
+            st.prefs = Prefs::default();
+            save_prefs(&st.prefs);
+            st.settings_notice = Some("Preferences reset to defaults.".into());
+            drop(st);
+            render(&rs_root, &rs_state);
+        }),
+    );
+    append(&g_card, &util_row);
+    append(&stack, &g_card);
+
+    // 3. Remembered Pairing Codes
+    let s_card = el("section", "settings-card");
+    let sessions = list_sessions();
+    let s_head = el("div", "settings-card-head");
+    let s_hl = el("div", "");
+    append(&s_hl, &text_el("h2", "settings-card-title", "Remembered Pairing Keys"));
+    append(
+        &s_hl,
+        &text_el(
+            "p",
+            "settings-card-sub",
+            &format!("{} saved scooter session(s) in this browser.", sessions.len()),
+        ),
+    );
+    append(&s_head, &s_hl);
+    append(&s_card, &s_head);
+
+    if sessions.is_empty() {
+        append(
+            &s_card,
+            &text_el("div", "settings-row-desc", "No remembered pairing keys stored yet."),
+        );
+    } else {
+        let list = el("div", "settings-saved-list");
+        for sess in &sessions {
+            let item = el("div", "settings-saved-item");
+            let meta = el("div", "settings-saved-meta");
+            append(&meta, &text_el("span", "mono", &sess.bt_name));
+            if let Some(m) = &sess.model {
+                append(&meta, &text_el("span", "settings-row-desc", &format!("Ninebot {m}")));
+            }
+            if let Some(r) = &sess.region {
+                append(&meta, &text_el("span", "region-badge", r));
+            }
+            if sess.password_hex.is_some() {
+                append(&meta, &text_el("span", "key-saved-badge", "KEY SAVED"));
+            }
+            append(&item, &meta);
+
+            let name = sess.bt_name.clone();
+            let f_root = root.clone();
+            let f_state = Rc::clone(state);
+            append(
+                &item,
+                &button("Forget", "btn btn-sm btn-ghost", move || {
+                    delete_session(&name);
+                    f_state.borrow_mut().settings_notice = Some(format!("Forgot saved session for {name}."));
+                    render(&f_root, &f_state);
+                }),
+            );
+            append(&list, &item);
+        }
+        append(&s_card, &list);
+
+        let clear_acts = el("div", "settings-actions");
+        if confirm_clear {
+            let c_root = root.clone();
+            let c_state = Rc::clone(state);
+            append(
+                &clear_acts,
+                &button("Confirm clear all keys", "btn btn-sm btn-danger", move || {
+                    clear_all_sessions();
+                    let mut st = c_state.borrow_mut();
+                    st.confirm_clear_keys = false;
+                    st.settings_notice = Some("Cleared all remembered pairing keys.".into());
+                    drop(st);
+                    render(&c_root, &c_state);
+                }),
+            );
+            let x_root = root.clone();
+            let x_state = Rc::clone(state);
+            append(
+                &clear_acts,
+                &button("Cancel", "btn btn-sm btn-ghost", move || {
+                    x_state.borrow_mut().confirm_clear_keys = false;
+                    render(&x_root, &x_state);
+                }),
+            );
+        } else {
+            let c_root = root.clone();
+            let c_state = Rc::clone(state);
+            append(
+                &clear_acts,
+                &button("Clear all remembered pairing codes", "btn btn-sm btn-danger", move || {
+                    c_state.borrow_mut().confirm_clear_keys = true;
+                    render(&c_root, &c_state);
+                }),
+            );
+        }
+        append(&s_card, &clear_acts);
+    }
+
+    append(&stack, &s_card);
+    stack
+}
+
+fn settings_toggle_row(
+    label: &str,
+    desc: &str,
+    checked: bool,
+    mut on_change: impl FnMut(bool) + 'static,
+) -> Element {
+    let row = el("div", "settings-row");
+    let info = el("div", "settings-row-info");
+    append(&info, &text_el("span", "settings-row-label", label));
+    append(&info, &text_el("span", "settings-row-desc", desc));
+    append(&row, &info);
+
+    let ctrl = el("div", "settings-row-ctrl");
+    let cb: HtmlInputElement = el("input", "toggle-switch").dyn_into().expect("checkbox");
+    cb.set_type("checkbox");
+    cb.set_checked(checked);
+    let cb_clone = cb.clone();
+    let closure = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        on_change(cb_clone.checked());
+    });
+    let _ = cb.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+    closure.forget();
+    append(&ctrl, &cb);
+    append(&row, &ctrl);
+    row
+}
+
+fn render_dashboard_tab(data: &DashboardData, units: UnitSystem) -> Element {
     let wrap = el("div", "dashboard");
     let tel = &data.telemetry;
+    let imperial = units == UnitSystem::Imperial;
+    let fmt_spd_int = |v: Option<u16>| {
+        v.map(|k| {
+            if imperial {
+                format!("{:.1} mph", (k as f64) * 0.621_371)
+            } else {
+                format!("{k} km/h")
+            }
+        })
+        .unwrap_or_else(|| "—".into())
+    };
+    let fmt_spd_f = |v: Option<f64>| {
+        v.map(|k| {
+            if imperial {
+                format!("{:.1} mph", k * 0.621_371)
+            } else {
+                format!("{k:.1} km/h")
+            }
+        })
+        .unwrap_or_else(|| "—".into())
+    };
+    let fmt_dist = |v: Option<f64>, dec: usize| {
+        v.map(|k| {
+            if imperial {
+                let mi = k * 0.621_371;
+                if dec == 1 { format!("{mi:.1} mi") } else { format!("{mi:.2} mi") }
+            } else if dec == 1 {
+                format!("{k:.1} km")
+            } else {
+                format!("{k:.2} km")
+            }
+        })
+        .unwrap_or_else(|| "—".into())
+    };
+    let fmt_temp = |v: Option<f64>| {
+        v.map(|c| {
+            if imperial {
+                format!("{:.1} °F", c * 1.8 + 32.0)
+            } else {
+                format!("{c:.1} °C")
+            }
+        })
+        .unwrap_or_else(|| "—".into())
+    };
 
     // 1. Battery & power
     let bat_card = el("section", "panel");
@@ -2106,14 +2948,14 @@ fn render_dashboard_tab(data: &DashboardData) -> Element {
     let stats_card = el("section", "panel");
     append(&stats_card, &text_el("h2", "panel-title", "Scooter Telemetry"));
     let sg = el("div", "grid-3");
-    append(&sg, &stat_tile("Speed Limit", &tel.speed_limit_kmh.map(|v| format!("{v} km/h")).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Max Speed Cap", &tel.rated_speed_kmh.map(|v| format!("{v} km/h")).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Current Speed", &tel.speed_kmh.map(|v| format!("{v:.1} km/h")).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Est. Range", &tel.range_km.map(|v| format!("{v:.1} km")).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Odometer", &tel.odometer_km.map(|v| format!("{v:.2} km")).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Trip Distance", &tel.trip_km.map(|v| format!("{v:.2} km")).unwrap_or_else(|| "—".into()), "", None));
+    append(&sg, &stat_tile("Speed Limit", &fmt_spd_int(tel.speed_limit_kmh), "", None));
+    append(&sg, &stat_tile("Max Speed Cap", &fmt_spd_int(tel.rated_speed_kmh), "", None));
+    append(&sg, &stat_tile("Current Speed", &fmt_spd_f(tel.speed_kmh), "", None));
+    append(&sg, &stat_tile("Est. Range", &fmt_dist(tel.range_km, 1), "", None));
+    append(&sg, &stat_tile("Odometer", &fmt_dist(tel.odometer_km, 2), "", None));
+    append(&sg, &stat_tile("Trip Distance", &fmt_dist(tel.trip_km, 2), "", None));
     append(&sg, &stat_tile("Trip Time", &tel.trip_time_s.map(fmt_duration).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Controller Temp", &tel.body_temp_c.map(|v| format!("{v:.1} °C")).unwrap_or_else(|| "—".into()), "", None));
+    append(&sg, &stat_tile("Controller Temp", &fmt_temp(tel.body_temp_c), "", None));
     append(&sg, &stat_tile("Gear Mode", &tel.gear_mode.map(gear_mode_label).unwrap_or_else(|| "—".into()), "", None));
     let (err_txt, err_tone) = match tel.error_code {
         Some(0) => ("None".into(), Some("ok")),
@@ -2385,6 +3227,18 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
                         is_demo: true,
                     },
                 );
+            }
+        }),
+    );
+    append(&left, &text_el("span", "footer-sep", "|"));
+
+    let s_root = root.clone();
+    let s_state = Rc::clone(state);
+    append(
+        &left,
+        &button("Settings", "btn-text", move || {
+            if !matches!(s_state.borrow().screen, Screen::Busy { .. } | Screen::Settings) {
+                navigate(&s_root, &s_state, Screen::Settings);
             }
         }),
     );
