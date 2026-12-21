@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <title>NBDT — Ninebot X3 Diagnostic Tool</title>
+  <link rel="stylesheet" href="./style.css?v=20261221rs1" />
+</head>
+<body>
+  <div id="app">
+    <div class="shell">
+      <section class="card busy-card" style="margin-top: 3rem;">
+        <div class="spinner"></div>
+        <h2 class="busy-title">Loading NBDT…</h2>
+      </section>
+    </div>
+  </div>
+  <script type="module">
+    import init from "./pkg/nbdt.js?v=20261221rs1";
+    init().catch((err) => {
+      const app = document.getElementById("app");
+      if (app) {
+        app.innerHTML = `<div class="shell"><div class="banner error"><strong>Failed to start app</strong><div class="banner-body">${String(err)}</div></div></div>`;
+      }
+    });
+  </script>
+</body>
+</html>

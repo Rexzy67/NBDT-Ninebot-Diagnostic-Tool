@@ -6,3 +6,7 @@ __pycache__/
 # Contains scooter passwords/serials written by the BLE library — never commit
 backend/vendor/.segway_session.json
 .segway_session.json
+
+# Rust / WASM build outputs
+/target/
+/dist/

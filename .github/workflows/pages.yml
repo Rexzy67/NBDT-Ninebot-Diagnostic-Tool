@@ -1,4 +1,4 @@
-name: Deploy web app to GitHub Pages
+name: Deploy Rust/WASM app to GitHub Pages
 
 on:
   push:
@@ -15,9 +15,12 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
+env:
+  WASM_BINDGEN_VERSION: "0.2.130"
+
 jobs:
-  test:
-    name: Run crypto tests
+  build-and-test:
+    name: Test & build Rust/WASM
     runs-on: ubuntu-latest
 
     steps:
@@ -37,28 +40,50 @@ jobs:
           SOURCE_DIR=$(find source -mindepth 1 -maxdepth 1 -type d | head -n 1)
           cp -a "$SOURCE_DIR"/. .
 
-      - name: Set up Python
+      - name: Set up Python (reference crypto vectors)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-
-      - name: Install Python dependencies
-        run: python -m pip install pycryptodome
+          python-version: "3.12"
 
       - name: Regenerate crypto test vectors
-        run: python web/test/generate_vectors.py
+        run: |
+          python -m pip install pycryptodome
+          python tests/generate_vectors.py
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: '20'
+          targets: wasm32-unknown-unknown
 
-      - name: Verify JavaScript crypto implementation
-        run: node web/test/crypto.test.mjs
+      - name: Run Rust unit & integration tests
+        run: cargo test --locked
+
+      - name: Build WASM release binary
+        run: cargo build --locked --target wasm32-unknown-unknown --release
+
+      - name: Install wasm-bindgen CLI
+        run: |
+          curl -fL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o wasm-bindgen.tar.gz
+          tar -xzf wasm-bindgen.tar.gz
+          install -m 0755 "wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+
+      - name: Package static site into dist/
+        run: |
+          mkdir -p dist/pkg
+          wasm-bindgen --target web --no-typescript --out-dir dist/pkg target/wasm32-unknown-unknown/release/nbdt.wasm
+          cp assets/index.html assets/style.css dist/
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload dist directory
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
 
   deploy:
     name: Deploy to GitHub Pages
-    needs: test
+    needs: build-and-test
     runs-on: ubuntu-latest
 
     environment:
@@ -66,30 +91,6 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Download repository source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPOSITORY: ${{ github.repository }}
-          GH_SHA: ${{ github.sha }}
-        run: |
-          mkdir -p source
-          curl -fL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GH_REPOSITORY/zipball/$GH_SHA" \
-            -o source.zip
-          unzip -q source.zip -d source
-          SOURCE_DIR=$(find source -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          cp -a "$SOURCE_DIR"/. .
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload web directory
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: web
-
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

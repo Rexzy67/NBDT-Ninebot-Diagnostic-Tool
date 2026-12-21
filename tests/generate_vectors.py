@@ -1,12 +1,12 @@
 """
 generate_vectors.py — emit deterministic reference vectors from the Python
-crypto so web/test/crypto.test.mjs can verify the JavaScript port byte-for-byte.
+crypto reference so `cargo test` verifies the Rust port byte-for-byte.
 
-Run from the repo (uses the backend venv, which has pycryptodome):
+Run from the repo root:
 
-    backend/.venv/Scripts/python.exe web/test/generate_vectors.py
+    python tests/generate_vectors.py
 
-Writes web/test/vectors.json.
+Writes tests/vectors.json.
 """
 import json
 import os
@@ -14,8 +14,7 @@ import random
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_WEB = os.path.dirname(_HERE)
-_ROOT = os.path.dirname(_WEB)
+_ROOT = os.path.dirname(_HERE)
 _VENDOR = os.path.join(_ROOT, "backend", "vendor")
 sys.path.insert(0, _VENDOR)
 
@@ -30,11 +29,9 @@ def hx(b) -> str:
 def main() -> None:
     vectors: dict = {}
 
-    # --- Known-answer tests (independent of the scooter) ---
     vectors["sha1_abc"] = hx(nc.hashlib.sha1(b"abc").digest())
     vectors["sha256_abc"] = hx(nc.hashlib.sha256(b"abc").digest())
 
-    # --- AES-128 raw block: FIPS-197 vector + random cross-checks ---
     fips_key = bytes(range(16))
     fips_pt = bytes([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
                      0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
@@ -50,7 +47,6 @@ def main() -> None:
         aes_cases.append({"key": hx(k), "block": hx(blk), "ct": hx(ct)})
     vectors["aes_random"] = aes_cases
 
-    # --- Key derivation ---
     vectors["derive_key"] = [
         {"key1": hx(b"TESTDEVICE0001"), "key2": None,
          "out": hx(nc.derive_key(b"TESTDEVICE0001", None))},
@@ -60,7 +56,6 @@ def main() -> None:
          "out": hx(nc.derive_key(b"", b"\x00" * 16))},
     ]
 
-    # --- java.util.Random LCG ---
     r = nc.JavaRandom(12345)
     vectors["javarandom_12345_4"] = hx(r.next_bytes(4))
     r2 = nc.JavaRandom(0)
@@ -68,9 +63,8 @@ def main() -> None:
     r3 = nc.JavaRandom(-987654321)
     vectors["javarandom_neg_16"] = hx(r3.next_bytes(16))
 
-    # --- Non-SN encrypt (Gen3 zeros ecb_input, Gen2 FW_DATA) ---
     pt = bytes([0x5A, 0xB5, 0x00, 0x3E, 0x04, 0x5B, 0x00])
-    g3 = nc.NbCrypto()  # default zeros
+    g3 = nc.NbCrypto()
     g3.set_key(b"TESTDEVICE0001", None)
     vectors["non_sn_gen3"] = {"pt": hx(pt), "ct": hx(g3.encrypt(pt))}
 
@@ -78,13 +72,11 @@ def main() -> None:
     g2.set_key(b"TESTDEVICE0001", None)
     vectors["non_sn_gen2"] = {"pt": hx(pt), "ct": hx(g2.encrypt(pt))}
 
-    # A longer (multi-block) non-SN payload to exercise the repeating keystream.
     pt_long = bytes([0x5A, 0xB5, 0x20]) + bytes(range(0x20))
     g2l = nc.NbCrypto(ecb_input=nc.FW_DATA[:16])
     g2l.set_key(b"ABCDEFGHIJ123456", None)
     vectors["non_sn_gen2_long"] = {"pt": hx(pt_long), "ct": hx(g2l.encrypt(pt_long))}
 
-    # --- SN-mode encrypt/decrypt ---
     auth = bytes(range(16))
     sn_pt = bytes([0x5A, 0xB5, 0x02, 0x3E, 0x04, 0x5C, 0x00, 0xAA, 0xBB])
     s1 = nc.NbCrypto()
@@ -94,14 +86,12 @@ def main() -> None:
     sn_ct = s1.encrypt(sn_pt)
     vectors["sn_mode"] = {"pt": hx(sn_pt), "ct": hx(sn_ct), "auth": hx(auth)}
 
-    # Round trip: fresh context decrypts it.
     s2 = nc.NbCrypto()
     s2.set_key(b"TESTDEVICE0001", auth)
     s2.set_auth_param(auth)
     dec, rc = s2.decrypt(sn_ct)
     vectors["sn_mode_roundtrip"] = {"pt": hx(dec), "rc": rc}
 
-    # --- generate_password (fixed time => deterministic) ---
     for t in (1700000000000, 0, 1):
         pw = nc.generate_password(auth, time_ms=t)
         vectors[f"genpw_{t}"] = {"auth": hx(auth), "time_ms": t, "pw": hx(pw)}

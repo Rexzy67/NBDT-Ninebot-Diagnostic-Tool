@@ -1,0 +1,42 @@
+[package]
+name = "nbdt"
+version = "0.1.0"
+edition = "2021"
+description = "NBDT — Ninebot X3 Diagnostic Tool (100% Rust + WebAssembly + Web Bluetooth)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde_json = "1.0"
+futures-channel = "0.3"
+web-sys = { version = "0.3", features = [
+  "Document",
+  "DomTokenList",
+  "Element",
+  "Event",
+  "EventTarget",
+  "HtmlButtonElement",
+  "HtmlDetailsElement",
+  "HtmlElement",
+  "HtmlInputElement",
+  "Navigator",
+  "Node",
+  "Storage",
+  "Window",
+] }
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

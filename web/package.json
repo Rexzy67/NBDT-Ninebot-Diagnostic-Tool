@@ -1,6 +1,0 @@
-{
-  "name": "nbdt-web",
-  "private": true,
-  "type": "module",
-  "description": "Static Web Bluetooth Ninebot diagnostic app (no build step). ES modules so the crypto/protocol code is shared between the browser and the Node cross-check test."
-}
