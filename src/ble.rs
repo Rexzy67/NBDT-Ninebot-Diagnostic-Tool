@@ -121,6 +121,9 @@ extern "C" {
 
     #[wasm_bindgen(method, getter)]
     fn notify(this: &BluetoothCharacteristicProperties) -> bool;
+
+    #[wasm_bindgen(method, getter)]
+    fn indicate(this: &BluetoothCharacteristicProperties) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -532,6 +535,9 @@ pub struct WebBleTransport {
     notify_char: BluetoothRemoteGattCharacteristic,
     use_write_no_response: bool,
     fragment_size: usize,
+    // Keep extra CCCD subscriptions (e.g. 6e400004 / 6e400006 on Max G3) alive for
+    // the full session so GATT state matches g3-connect.
+    extra_notify_chars: Vec<BluetoothRemoteGattCharacteristic>,
     rx: Rc<RefCell<RxState>>,
     notify_cb: Closure<dyn FnMut(Event)>,
     disconnect_cb: Closure<dyn FnMut(Event)>,
@@ -667,6 +673,44 @@ impl WebBleTransport {
             msg: format!("Notifications enabled on {notify_uuid}"),
         });
 
+        // Match g3-connect: also enable notifications on sibling notify/indicate
+        // characteristics exposed by Nordic UART and Ninebot Custom services.
+        let mut extra_notify_chars: Vec<BluetoothRemoteGattCharacteristic> = Vec::new();
+        if let Ok(svcs_val) = JsFuture::from(server.get_primary_services()).await {
+            if let Ok(svcs) = svcs_val.dyn_into::<Array>() {
+                for i in 0..svcs.length() {
+                    let svc: BluetoothRemoteGattService = svcs.get(i).unchecked_into();
+                    let su = svc.uuid().to_ascii_lowercase();
+                    if su != NORDIC_SERVICE && su != NB_SERVICE {
+                        continue;
+                    }
+                    let Ok(chars_val) = JsFuture::from(svc.get_characteristics()).await else {
+                        continue;
+                    };
+                    let Ok(chars) = chars_val.dyn_into::<Array>() else {
+                        continue;
+                    };
+                    for j in 0..chars.length() {
+                        let ch: BluetoothRemoteGattCharacteristic = chars.get(j).unchecked_into();
+                        let cu = ch.uuid().to_ascii_lowercase();
+                        if cu == notify_uuid.to_ascii_lowercase() {
+                            continue;
+                        }
+                        let p = ch.properties();
+                        if p.notify() || p.indicate() {
+                            if JsFuture::from(ch.start_notifications()).await.is_ok() {
+                                on_event.borrow_mut()(HandshakeEvent::Log {
+                                    level: LogLevel::Info,
+                                    msg: format!("Sibling notifications enabled on {cu}"),
+                                });
+                                extra_notify_chars.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let adv_name = device.name();
         let gatt_name = read_gatt_device_name(&server).await;
         let name_candidates = order_name_candidates(gatt_name.clone(), adv_name.clone());
@@ -678,8 +722,8 @@ impl WebBleTransport {
             ),
         });
 
-        // Let firmware settle and drop stale notifications queued on connect.
-        sleep_ms(200).await;
+        // Clear any immediate queued bytes before starting PRE_COMM (no artificial sleep,
+        // matching g3-connect).
         rx.borrow_mut().drain();
 
         let bt_name = name_candidates
@@ -698,6 +742,7 @@ impl WebBleTransport {
             notify_char,
             use_write_no_response,
             fragment_size: fragment_size.clamp(20, 512),
+            extra_notify_chars,
             rx,
             notify_cb,
             disconnect_cb,
@@ -718,6 +763,7 @@ impl WebBleTransport {
             "gattserverdisconnected",
             self.disconnect_cb.as_ref().unchecked_ref(),
         );
+        self.extra_notify_chars.clear();
         if self.server.connected() {
             self.server.disconnect();
         }
@@ -843,6 +889,26 @@ impl Transport for WebBleTransport {
         if let Ok(mut st) = self.rx.try_borrow_mut() {
             st.drain();
         }
+    }
+
+    fn random_password(&self, auth: &[u8; 16]) -> [u8; 16] {
+        // Match g3-connect: use browser WebCrypto CSPRNG (`crypto.getRandomValues`).
+        if let Some(win) = web_sys::window() {
+            if let Ok(crypto_obj) = Reflect::get(&win, &JsValue::from_str("crypto")) {
+                if let Ok(fn_val) = Reflect::get(&crypto_obj, &JsValue::from_str("getRandomValues"))
+                {
+                    if let Ok(get_random) = fn_val.dyn_into::<Function>() {
+                        let arr = Uint8Array::new_with_length(16);
+                        if get_random.call1(&crypto_obj, &arr).is_ok() {
+                            let mut out = [0u8; 16];
+                            arr.copy_to(&mut out);
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        crate::crypto::generate_password(auth, self.now_ms())
     }
 
     fn is_closed(&self) -> bool {

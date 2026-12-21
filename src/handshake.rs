@@ -117,6 +117,11 @@ pub trait Transport {
     fn recv(&mut self, timeout_ms: u32) -> impl Future<Output = Result<Vec<u8>, HandshakeError>>;
     /// Discard any buffered or queued stale notifications before starting a fresh exchange.
     fn drain_rx(&mut self) {}
+    /// Generate a 16-byte pairing key (browser uses `crypto.getRandomValues`,
+    /// matching `g3-connect`; mocks default to deterministic `generate_password`).
+    fn random_password(&self, auth: &[u8; 16]) -> [u8; 16] {
+        generate_password(auth, self.now_ms())
+    }
     fn is_closed(&self) -> bool;
     fn now_ms(&self) -> i64;
     fn sleep_ms(&mut self, ms: u32) -> impl Future<Output = ()>;
@@ -810,9 +815,11 @@ where
                 let Some(parsed) = cls.parsed else {
                     continue;
                 };
-                if parsed.cmd != CMD_PRE_COMM || parsed.data.len() < 30 {
+                let board_ok = parsed.board_id == cfg.ble_board || parsed.board_id == 0x21;
+                if !board_ok || parsed.cmd != CMD_PRE_COMM || parsed.data.len() < 30 {
                     last_detail = format!(
-                        "unexpected frame cmd=0x{:02X} data_len={}",
+                        "unexpected frame board=0x{:02X} cmd=0x{:02X} data_len={}",
+                        parsed.board_id,
                         parsed.cmd,
                         parsed.data.len()
                     );
@@ -914,8 +921,9 @@ where
     }
 
     crypto.set_key(Some(bt_name), Some(&pre.auth));
-    // Generate one password for the entire SET_PWD phase — never rotate mid-wait.
-    let new_pwd = generate_password(&pre.auth, transport.now_ms());
+    // Generate one 16-byte pairing key for the entire SET_PWD phase
+    // (browser uses crypto.getRandomValues, matching g3-connect).
+    let new_pwd = transport.random_password(&pre.auth);
     let pwd_frame = build_set_pwd(cfg.ble_board, &new_pwd, pre.gen);
     let redacted_tx = redact_set_pwd_tx(&pwd_frame);
 
@@ -1117,49 +1125,6 @@ where
 // Phase 3: AUTH (dual-counter schedule reconciling rxCtr+1 and txMax+1)
 // ---------------------------------------------------------------------------
 
-struct AuthProbe<'a> {
-    label: &'static str,
-    k1: &'a [u8],
-    ctr: u32,
-}
-
-fn build_auth_schedule<'a>(
-    password: &'a [u8; 16],
-    bt_name: &'a [u8],
-    used_stored_password: bool,
-    ctrs: &CounterTracker,
-) -> Vec<AuthProbe<'a>> {
-    let mut plan: Vec<AuthProbe<'a>> = Vec::new();
-    let mut push_unique = |label: &'static str, k1: &'a [u8], ctr: u32| {
-        if ctr >= 2 && !plan.iter().any(|p| p.k1 == k1 && p.ctr == ctr) {
-            plan.push(AuthProbe { label, k1, ctr });
-        }
-    };
-
-    if used_stored_password {
-        push_unique("password+auth [stored #1]", password, 2);
-        push_unique("password+auth [stored #2]", password, 3);
-        push_unique("password+auth [stored #3]", password, 4);
-        push_unique("name+auth [fallback]", bt_name, 5);
-        return plan;
-    }
-
-    // Chained counter (matching g3-connect / Ninebot Encryption2 spec):
-    // never rewind the counter backwards below `tx_max` or `set_pwd_rx_ctr`.
-    let base = ctrs
-        .tx_max
-        .max(ctrs.set_pwd_rx_ctr.unwrap_or(1));
-    let c1 = base.saturating_add(1);
-    let c2 = c1.saturating_add(1);
-    let c3 = c2.saturating_add(1);
-    let c4 = c3.saturating_add(1);
-    push_unique("password+auth [chained #1]", password, c1);
-    push_unique("password+auth [chained #2]", password, c2);
-    push_unique("password+auth [chained #3]", password, c3);
-    push_unique("name+auth [fallback]", bt_name, c4);
-    plan
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn phase_auth<T, F>(
     transport: &mut T,
@@ -1186,143 +1151,147 @@ where
     });
 
     let auth_frame = build_auth(cfg.ble_board, &pre.sn, pre.gen);
-    let plan = build_auth_schedule(password, bt_name, used_stored_password, ctrs);
+    crypto.set_key(Some(password), Some(&pre.auth));
+
+    let start = transport.now_ms();
+    let deadline = start + 10_000;
+    let mut last_send: i64 = start - 500;
+    let mut attempt = 0usize;
     let mut last_rc: Option<u8> = None;
 
-    for probe in plan {
+    // Match g3-connect verbatim: repeat AUTH every 500ms for up to 10s with
+    // strictly chained counters and only accept rc=0, cmd=0x5D, index=1.
+    while transport.now_ms() < deadline {
         if transport.is_closed() {
             return Err(HandshakeError::Disconnected("during AUTH".into()));
         }
-
-        crypto.set_key(Some(probe.k1), Some(&pre.auth));
-        // `encrypt()` pre-increments counter by 1, so set counter to `probe.ctr - 1`.
-        crypto.set_counter(probe.ctr.saturating_sub(1));
-        let cb = crypto.counter();
-        let auth_enc = crypto.encrypt(&auth_frame);
-        let ca = crypto.counter();
-        ctrs.record_tx(ca);
-
-        on_event(HandshakeEvent::Log {
-            level: LogLevel::Info,
-            msg: format!(
-                "TX AUTH [{}] (plain={}B, enc={}B, ctr={cb}->{ca})",
-                probe.label,
-                auth_frame.len(),
-                auth_enc.len()
-            ),
-        });
-        on_event(HandshakeEvent::Frame {
-            dir: "TX",
-            label: "AUTH",
-            len: auth_frame.len(),
-            rc: None,
-            hex: bytes_to_hex_space(&auth_frame),
-        });
-        transport.send(&auth_enc).await?;
-
-        let attempt_deadline = transport.now_ms() + cfg.auth_timeout_ms as i64;
-        while transport.now_ms() < attempt_deadline {
-            let rem = (attempt_deadline - transport.now_ms()).max(0) as u32;
-            if rem == 0 {
-                break;
-            }
-            let resp_enc = match transport.recv(rem).await {
-                Ok(data) => data,
-                Err(e) => {
-                    if transport.is_closed() {
-                        return Err(e);
-                    }
-                    on_event(HandshakeEvent::Log {
-                        level: LogLevel::Warn,
-                        msg: format!("AUTH timeout with {} (ctr={ca})", probe.label),
-                    });
-                    break;
-                }
-            };
-
-            let (plain, rc) = crypto.decrypt(&resp_enc);
-            last_rc = Some(rc);
-            let cls = classify_rx_frame(
-                &resp_enc,
-                &plain,
-                rc,
-                Some(&auth_enc),
-                Some(&auth_frame),
-                Some(CMD_AUTH),
-                Some(cfg.ble_board),
-                pre.has_stored_pwd,
-            );
-            let mac_status = if rc == 0 { "pass" } else { "fail" };
-
-            on_event(HandshakeEvent::Frame {
-                dir: "RX",
-                label: "AUTH",
-                len: plain.len(),
-                rc: Some(rc),
-                hex: bytes_to_hex_space(&plain),
-            });
+        let now = transport.now_ms();
+        if attempt == 0 || now - last_send >= 500 {
+            attempt += 1;
+            last_send = now;
+            let base = crypto.counter().max(ctrs.tx_max).max(ctrs.set_pwd_rx_ctr.unwrap_or(1));
+            crypto.set_counter(base);
+            let cb = crypto.counter();
+            let auth_enc = crypto.encrypt(&auth_frame);
+            let ca = crypto.counter();
+            ctrs.record_tx(ca);
             on_event(HandshakeEvent::Log {
-                level: if cls.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
+                level: LogLevel::Info,
                 msg: format!(
-                    "RX AUTH [{}] ({}B wire, {}B plain, rc={rc}, mac={mac_status}, rxCtr={:?}, {}): {}",
-                    probe.label,
-                    resp_enc.len(),
-                    plain.len(),
-                    cls.rx_ctr,
-                    cls.kind.as_str(),
-                    cls.note
+                    "TX AUTH #{attempt} (plain={}B, enc={}B, ctr={cb}->{ca})",
+                    auth_frame.len(),
+                    auth_enc.len()
                 ),
             });
+            on_event(HandshakeEvent::Frame {
+                dir: "TX",
+                label: "AUTH",
+                len: auth_frame.len(),
+                rc: None,
+                hex: bytes_to_hex_space(&auth_frame),
+            });
+            transport.send(&auth_enc).await?;
+        }
 
-            if rc != 0 {
-                on_event(HandshakeEvent::Log {
-                    level: LogLevel::Warn,
-                    msg: format!(
-                        "RX AUTH raw wire: {} | plain: {}",
-                        bytes_to_hex_space(&resp_enc),
-                        bytes_to_hex_space(&plain)
-                    ),
-                });
-                if let Some(alt_match) = probe_alt_key_label(
-                    &resp_enc,
-                    pre.gen.ecb_input(),
-                    &pre.auth,
-                    bt_name,
-                    &pre.sn,
-                    Some(password),
-                ) {
-                    on_event(HandshakeEvent::Log {
-                        level: LogLevel::Warn,
-                        msg: format!("DIAGNOSTIC ONLY (ignored): rc!=0 AUTH matched {alt_match}"),
-                    });
+        let rem = (deadline - transport.now_ms()).max(0) as u32;
+        if rem == 0 {
+            break;
+        }
+        let wait_ms = ((last_send + 500) - transport.now_ms()).max(1) as u32;
+        let resp_enc = match transport.recv(wait_ms.min(rem)).await {
+            Ok(data) => data,
+            Err(e) => {
+                if transport.is_closed() {
+                    return Err(e);
                 }
                 continue;
             }
+        };
 
-            let Some(parsed) = cls.parsed else {
-                continue;
-            };
-            if parsed.cmd != CMD_AUTH {
-                // Ignore late SET_PWD / PRE_COMM echoes while waiting for AUTH.
-                continue;
-            }
-            if parsed.index != 1 {
-                return Err(HandshakeError::AuthRejected {
-                    used_stored_password,
-                    index: parsed.index,
+        let (plain, rc) = crypto.decrypt(&resp_enc);
+        last_rc = Some(rc);
+        let cls = classify_rx_frame(
+            &resp_enc,
+            &plain,
+            rc,
+            None,
+            Some(&auth_frame),
+            Some(CMD_AUTH),
+            Some(cfg.ble_board),
+            pre.has_stored_pwd,
+        );
+        let mac_status = if rc == 0 { "pass" } else { "fail" };
+
+        on_event(HandshakeEvent::Frame {
+            dir: "RX",
+            label: "AUTH",
+            len: plain.len(),
+            rc: Some(rc),
+            hex: bytes_to_hex_space(&plain),
+        });
+        on_event(HandshakeEvent::Log {
+            level: if cls.kind == RxKind::Ok { LogLevel::Info } else { LogLevel::Warn },
+            msg: format!(
+                "RX AUTH ({}B wire, {}B plain, rc={rc}, mac={mac_status}, rxCtr={:?}, {}): {}",
+                resp_enc.len(),
+                plain.len(),
+                cls.rx_ctr,
+                cls.kind.as_str(),
+                cls.note
+            ),
+        });
+
+        if rc != 0 {
+            on_event(HandshakeEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "RX AUTH raw wire: {} | plain: {}",
+                    bytes_to_hex_space(&resp_enc),
+                    bytes_to_hex_space(&plain)
+                ),
+            });
+            if let Some(alt_match) = probe_alt_key_label(
+                &resp_enc,
+                pre.gen.ecb_input(),
+                &pre.auth,
+                bt_name,
+                &pre.sn,
+                Some(password),
+            ) {
+                on_event(HandshakeEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("DIAGNOSTIC ONLY (ignored): rc!=0 AUTH matched {alt_match}"),
                 });
             }
-            if let Some(rx_c) = cls.rx_ctr {
-                ctrs.record_tx(u32::from(rx_c));
-            }
-            return Ok(());
+            continue;
         }
+
+        if let Some(rx_c) = cls.rx_ctr {
+            let rx_u32 = u32::from(rx_c);
+            if rx_u32 > 0 {
+                ctrs.record_tx(rx_u32);
+                crypto.set_counter(crypto.counter().max(rx_u32));
+            }
+        }
+        let Some(parsed) = cls.parsed else {
+            continue;
+        };
+        if parsed.cmd != CMD_AUTH {
+            continue;
+        }
+        if parsed.index != 1 {
+            return Err(HandshakeError::AuthRejected {
+                used_stored_password,
+                index: parsed.index,
+            });
+        }
+        return Ok(());
     }
 
     Err(HandshakeError::AuthFailed {
         used_stored_password,
         mac_mismatch: last_rc == Some(1),
-        detail: "no valid response from scooter across all AUTH key/counter attempts".into(),
+        detail: "no valid AUTH confirmation within 10s".into(),
     })
 }
 
