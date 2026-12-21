@@ -536,11 +536,16 @@ fn handle_event(root: &Element, state: &Rc<RefCell<AppState>>, ev: HandshakeEven
                 false
             }
         }
-        HandshakeEvent::PromptPowerButton => {
+        HandshakeEvent::PromptPowerButton { has_stored_pwd } => {
             let mut st = state.borrow_mut();
+            let detail = if has_stored_pwd {
+                "This scooter is already paired to another app (e.g. Segway). Tap its power button once to pair with NBDT — or cancel and enter its existing key under Advanced."
+            } else {
+                "Tap the power button on your scooter to approve pairing."
+            };
             st.screen = Screen::Busy {
                 step: "Press the power button once".into(),
-                detail: Some("Tap the power button on your scooter to approve pairing.".into()),
+                detail: Some(detail.into()),
                 prompt_button: true,
                 waiting_confirm: false,
                 progress: None,
@@ -624,6 +629,13 @@ fn render(root: &Element, state: &Rc<RefCell<AppState>>) {
         let body = text_el("div", "banner-body", &err);
         append(&box_el, &title);
         append(&box_el, &body);
+        let d_root = root.clone();
+        let d_state = Rc::clone(state);
+        let show_log = button("View diagnostics log", "btn-link", move || {
+            d_state.borrow_mut().diagnostics_open = true;
+            render(&d_root, &d_state);
+        });
+        append(&box_el, &show_log);
         append(&shell, &box_el);
     }
 

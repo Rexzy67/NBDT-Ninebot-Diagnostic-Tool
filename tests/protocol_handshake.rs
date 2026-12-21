@@ -69,6 +69,7 @@ struct MockScooter {
     phase: PeerPhase,
     emit_bogus_rc1: bool,
     emit_waiting_idx0: bool,
+    drop_first_set_pwd: bool,
     rx_queue: VecDeque<Vec<u8>>,
     seen_counters: Vec<(&'static str, u16)>,
     time_ms: i64,
@@ -88,6 +89,7 @@ impl MockScooter {
             phase: PeerPhase::PreComm,
             emit_bogus_rc1: false,
             emit_waiting_idx0: false,
+            drop_first_set_pwd: false,
             rx_queue: VecDeque::new(),
             seen_counters: Vec::new(),
             time_ms: 1_700_000_000_000,
@@ -122,6 +124,10 @@ impl MockScooter {
                 let (pt, rc) = self.crypto.decrypt(data);
                 assert_eq!(rc, 0);
                 assert_eq!(pt[5], CMD_SET_PWD);
+                if self.drop_first_set_pwd {
+                    self.drop_first_set_pwd = false;
+                    return;
+                }
                 self.password.copy_from_slice(&pt[7..23]);
                 if self.emit_bogus_rc1 {
                     // Exact rc=1 packet captured on Max G3 1CGBF2620C0838
@@ -334,4 +340,21 @@ fn full_handshake_ignores_rc1_and_reads_complete_dashboard() {
     .expect("stored-password handshake succeeds");
     assert!(hs2.used_stored_password);
     assert_eq!(scooter2.seen_counters, vec![("pre_comm", 0), ("auth", 2)]);
+}
+
+#[test]
+fn set_pwd_retry_strictly_increments_counter() {
+    let mut scooter = MockScooter::new("1CGBF2620C0838", None);
+    scooter.drop_first_set_pwd = true;
+    let mut crypto = NbCrypto::new(FW_DATA);
+    let cfg = HandshakeConfig::default();
+
+    let hs = block_on(handshake(&mut scooter, &mut crypto, "1CGBF2620C0838", None, &cfg, &mut |_| {}))
+        .expect("handshake succeeds after retry");
+    assert_eq!(hs.sn_str, "1CGBF2620C0838");
+    // Counter must strictly increase on SET_PWD retry (2 -> 3) to satisfy replay protection.
+    assert_eq!(
+        scooter.seen_counters,
+        vec![("pre_comm", 0), ("set_pwd", 2), ("set_pwd", 3), ("auth", 4)]
+    );
 }

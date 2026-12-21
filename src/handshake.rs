@@ -235,13 +235,14 @@ pub struct HandshakeConfig {
 
 impl Default for HandshakeConfig {
     fn default() -> Self {
+        // Retry timings aligned with upstream docs/authentication.md and handshake.dart.
         Self {
             gen: ProtocolGen::Gen2,
             ble_board: BoardRoles::default().ble,
-            pre_comm_retries: 3,
-            pre_comm_timeout_ms: 2500,
+            pre_comm_retries: 10,
+            pre_comm_timeout_ms: 2000,
             set_pwd_deadline_ms: 60_000,
-            set_pwd_retry_ms: 4000,
+            set_pwd_retry_ms: 2000,
             auth_timeout_ms: 2500,
         }
     }
@@ -392,15 +393,19 @@ where
         });
         saved
     } else {
-        on_event(HandshakeEvent::PromptPowerButton);
+        on_event(HandshakeEvent::PromptPowerButton { has_stored_pwd });
         on_event(HandshakeEvent::Status {
             step: "Press power button on scooter".into(),
-            detail: Some("Tap once to confirm pairing".into()),
+            detail: Some(if has_stored_pwd {
+                "Already paired to another app — tap the power button once to pair with NBDT.".into()
+            } else {
+                "Tap once to confirm pairing".into()
+            }),
         });
         if has_stored_pwd {
             on_event(HandshakeEvent::Log {
-                level: LogLevel::Info,
-                msg: "Scooter already has a bound key (has_stored_pwd=true). SET_PWD needs one power-button press to pair.".into(),
+                level: LogLevel::Warn,
+                msg: "Scooter reports has_stored_pwd=true. Attempting SET_PWD (press power button once to overwrite, or enter your existing {SN}_decrypt key under Advanced).".into(),
             });
         }
 
@@ -408,12 +413,12 @@ where
         let new_pwd = generate_password(&auth, transport.now_ms());
         let pwd_frame = build_set_pwd(ble, &new_pwd, gen);
 
-        // Encrypt once at ctr=2 and keep the same ciphertext on gentle retries
-        // until index=0 is received, so AUTH always follows immediately at ctr=3.
-        let pwd_enc = crypto.encrypt(&pwd_frame);
+        // Encrypt with a strictly increasing counter on every retry (docs/encryption.md
+        // replay check rejects counter <= last_counter; matches segway_ble_client.py).
+        let mut last_pwd_enc = crypto.encrypt(&pwd_frame);
         on_event(HandshakeEvent::Log {
             level: LogLevel::Info,
-            msg: format!("TX SET_PWD (ctr={}, {}B): {}", crypto.counter(), pwd_enc.len(), bytes_to_hex_space(&pwd_enc)),
+            msg: format!("TX SET_PWD (ctr={}, {}B): {}", crypto.counter(), last_pwd_enc.len(), bytes_to_hex_space(&last_pwd_enc)),
         });
         on_event(HandshakeEvent::Frame {
             dir: "TX",
@@ -422,7 +427,7 @@ where
             rc: None,
             hex: bytes_to_hex_space(&pwd_frame),
         });
-        transport.send(&pwd_enc).await?;
+        transport.send(&last_pwd_enc).await?;
 
         let start = transport.now_ms();
         let deadline = start + cfg.set_pwd_deadline_ms;
@@ -451,9 +456,10 @@ where
                     if !waiting_for_btn && now - last_send >= cfg.set_pwd_retry_ms as i64 && now < deadline {
                         retry_num += 1;
                         last_send = now;
+                        last_pwd_enc = crypto.encrypt(&pwd_frame);
                         on_event(HandshakeEvent::Log {
                             level: LogLevel::Info,
-                            msg: format!("TX SET_PWD retry #{retry_num} (ctr=2)"),
+                            msg: format!("TX SET_PWD retry #{retry_num} (ctr={}, {}B)", crypto.counter(), last_pwd_enc.len()),
                         });
                         on_event(HandshakeEvent::Frame {
                             dir: "TX",
@@ -462,7 +468,7 @@ where
                             rc: None,
                             hex: bytes_to_hex_space(&pwd_frame),
                         });
-                        transport.send(&pwd_enc).await?;
+                        transport.send(&last_pwd_enc).await?;
                     }
                     continue;
                 }
@@ -473,7 +479,7 @@ where
                 &e2,
                 &p2,
                 rc2,
-                Some(&pwd_enc),
+                Some(&last_pwd_enc),
                 Some(&pwd_frame),
                 Some(CMD_SET_PWD),
                 Some(ble),
@@ -532,6 +538,8 @@ where
             sn: sn_str.clone(),
             password: new_pwd,
         });
+        // Give the scooter firmware a short beat to switch session key state before AUTH.
+        transport.sleep_ms(100).await;
         new_pwd
     };
 

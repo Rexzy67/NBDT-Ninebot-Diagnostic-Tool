@@ -429,7 +429,9 @@ impl WebBleTransport {
         let props = write_char.properties();
         let can_write = props.write();
         let can_write_nr = props.write_without_response();
-        let use_write_no_response = !can_write && can_write_nr;
+        // Match segway_ble_client.py, ble_transport.dart, and the official Segway app
+        // (btsnoop_hci.log: 325/325 ATT 0x52 WRITE_CMD): prefer writeWithoutResponse.
+        let use_write_no_response = can_write_nr || !can_write;
         let write_mode_label = if use_write_no_response {
             "writeWithoutResponse"
         } else {
@@ -567,7 +569,7 @@ impl Transport for WebBleTransport {
                 .await
                 .map_err(|e| HandshakeError::Transport(js_err_string(&e)))?;
             if idx + 1 < chunks.len() {
-                sleep_ms(20).await;
+                sleep_ms(10).await;
             }
         }
         Ok(())

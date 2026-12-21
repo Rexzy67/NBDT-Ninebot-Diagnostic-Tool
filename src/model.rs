@@ -64,7 +64,7 @@ pub enum LogLevel {
 #[derive(Clone, Debug)]
 pub enum HandshakeEvent {
     Status { step: String, detail: Option<String> },
-    PromptPowerButton,
+    PromptPowerButton { has_stored_pwd: bool },
     WaitingConfirmation,
     SerialDetected(String),
     PasswordAccepted { sn: String, password: [u8; 16] },
