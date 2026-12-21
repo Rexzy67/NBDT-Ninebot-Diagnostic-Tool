@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 270" width="960" height="270" role="img" aria-label="NBDT Encryption2 Authentication Handshake Flow">
+  <style>
+    .bg { fill: #0d0d0f; stroke: #26262a; stroke-width: 1.5; }
+    .box { fill: #141418; stroke: #2e2e34; stroke-width: 1.25; }
+    .box-accent { fill: #16141d; stroke: #6f52a8; stroke-width: 1.25; }
+    .box-ok { fill: #121815; stroke: #2f6c4f; stroke-width: 1.25; }
+    .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f1f1f4; }
+    .sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #9c9ca6; }
+    .mono { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c8c8d2; }
+    .muted { font: 400 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7f7f8a; }
+    .arrow { stroke: #5a5a66; stroke-width: 1.5; fill: none; }
+    .arrow-dashed { stroke: #4b4b56; stroke-width: 1.25; stroke-dasharray: 4 3; fill: none; }
+    .head { fill: #5a5a66; }
+    .label { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b8b96; letter-spacing: 0.08em; }
+  </style>
+
+  <rect class="bg" x="1" y="1" width="958" height="268" rx="12" />
+
+  <text class="label" x="28" y="30">ENCRYPTION2 HANDSHAKE STATE MACHINE (0x5A 0xA5)</text>
+  <text class="muted" x="932" y="30" text-anchor="end">strict CBC-MAC validation (rc == 0 only)</text>
+
+  <!-- Phase 1: Drain & PRE_COMM -->
+  <rect class="box" x="28" y="54" width="196" height="118" rx="8" />
+  <text class="muted" x="42" y="76">PHASE 01</text>
+  <text class="title" x="42" y="96">PRE_COMM (0x5B)</text>
+  <text class="sub" x="42" y="116">Drain stale RX, non-SN mode</text>
+  <text class="mono" x="42" y="136">key: (bt_name, FW_DATA)</text>
+  <text class="mono" x="42" y="153">ctr: 0  -&gt;  rx: auth, sn</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path class="arrow" d="M 224 113 L 256 113" />
+  <polygon class="head" points="256,109 264,113 256,117" />
+
+  <!-- Phase 2: SET_PWD -->
+  <rect class="box-accent" x="266" y="54" width="212" height="118" rx="8" />
+  <text class="muted" x="280" y="76">PHASE 02 (NEW PAIR)</text>
+  <text class="title" x="280" y="96">SET_PWD (0x5C)</text>
+  <text class="sub" x="280" y="116">Pause retries on idx=0 wait</text>
+  <text class="mono" x="280" y="136">key: (bt_name, auth)</text>
+  <text class="mono" x="280" y="153">track tx_max &amp; set_pwd_rx</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path class="arrow" d="M 478 113 L 510 113" />
+  <polygon class="head" points="510,109 518,113 510,117" />
+
+  <!-- Phase 3: AUTH -->
+  <rect class="box" x="520" y="54" width="218" height="118" rx="8" />
+  <text class="muted" x="534" y="76">PHASE 03</text>
+  <text class="title" x="534" y="96">AUTH (0x5D)</text>
+  <text class="sub" x="534" y="116">1. (pwd, auth) @ rx_ctr + 1</text>
+  <text class="sub" x="534" y="134">2. (pwd, auth) @ tx_max + 1</text>
+  <text class="mono" x="534" y="153">3. fallback: (name, auth)</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <path class="arrow" d="M 738 113 L 770 113" />
+  <polygon class="head" points="770,109 778,113 770,117" />
+
+  <!-- Phase 4: COMM -->
+  <rect class="box-ok" x="780" y="54" width="152" height="118" rx="8" />
+  <text class="muted" x="794" y="76">SESSION</text>
+  <text class="title" x="794" y="96">COMM READY</text>
+  <text class="sub" x="794" y="116">Read 28 X3 regs</text>
+  <text class="mono" x="794" y="136">key: (pwd, auth)</text>
+  <text class="mono" x="794" y="153">AES-128 CTR+MAC</text>
+
+  <!-- Saved key skip path -->
+  <path class="arrow-dashed" d="M 126 172 L 126 206 L 629 206 L 629 178" />
+  <polygon class="head" points="625,180 629,172 633,180" />
+  <rect x="278" y="194" width="198" height="22" rx="4" fill="#0d0d0f" />
+  <text class="muted" x="377" y="209" text-anchor="middle">skip SET_PWD when key is saved</text>
+
+  <!-- Footer legend -->
+  <line x1="28" y1="234" x2="932" y2="234" stroke="#222226" stroke-width="1" />
+  <text class="muted" x="28" y="253">Transport: Nordic UART (6e400001-b5a3-f393-e0a9-e50e24dcca9e) preferred, Ninebot Custom fallback  |  Name fallback: GATT 0x2A00 &lt;-&gt; advertised name</text>
+</svg>

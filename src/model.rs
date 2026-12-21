@@ -61,6 +61,16 @@ pub enum LogLevel {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteMode {
+    /// Prefer writeWithoutResponse when available (matches official Segway app).
+    #[default]
+    Auto,
+    WithResponse,
+    WithoutResponse,
+}
+
 #[derive(Clone, Debug)]
 pub enum HandshakeEvent {
     Status { step: String, detail: Option<String> },
@@ -102,6 +112,8 @@ pub struct Prefs {
     pub remember_password: bool,
     #[serde(default = "default_fragment")]
     pub fragment_size: usize,
+    #[serde(default)]
+    pub write_mode: WriteMode,
 }
 
 fn default_true() -> bool {
@@ -117,6 +129,7 @@ impl Default for Prefs {
         Self {
             remember_password: true,
             fragment_size: 20,
+            write_mode: WriteMode::Auto,
         }
     }
 }

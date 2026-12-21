@@ -1,24 +1,26 @@
 //! Web Bluetooth transport implementation for `wasm32-unknown-unknown`.
 //!
 //! Uses direct `#[wasm_bindgen]` extern bindings for Web Bluetooth so the crate
-//! builds cleanly without `--cfg=web_sys_unstable_apis` or fragile unstable
-//! `web-sys` feature flags. Prefers Nordic UART (`6e400001-b5a3-f393-e0a9-e50e24dcca9e`)
-//! verified on Max G3, falling back to Ninebot Custom (`6e400001-0000-0000-006e-696e65626f74`).
+//! builds cleanly without `--cfg=web_sys_unstable_apis`. Prefers Nordic UART
+//! (`6e400001-b5a3-f393-e0a9-e50e24dcca9e`) verified on Max G3, falls back to
+//! Ninebot Custom (`6e400001-0000-0000-006e-696e65626f74`), and also supports
+//! listing previously permitted devices via `navigator.bluetooth.getDevices()`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use futures_channel::oneshot;
-use js_sys::{Array, DataView, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Array, DataView, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Event;
 
+use crate::boards::match_model_by_sn;
 use crate::crypto::bytes_to_hex_space;
 use crate::handshake::{HandshakeError, Transport};
-use crate::model::{HandshakeEvent, LogLevel};
+use crate::model::{HandshakeEvent, LogLevel, WriteMode};
 use crate::protocol::{SYNC1, SYNC2_GEN2, SYNC2_GEN3};
 
 // ---------------------------------------------------------------------------
@@ -36,6 +38,9 @@ extern "C" {
     #[wasm_bindgen(js_name = BluetoothDevice, extends = web_sys::EventTarget)]
     #[derive(Clone)]
     pub type BluetoothDevice;
+
+    #[wasm_bindgen(method, getter)]
+    pub fn id(this: &BluetoothDevice) -> Option<String>;
 
     #[wasm_bindgen(method, getter)]
     pub fn name(this: &BluetoothDevice) -> Option<String>;
@@ -59,15 +64,27 @@ extern "C" {
     #[wasm_bindgen(method, js_name = getPrimaryService)]
     fn get_primary_service(this: &BluetoothRemoteGattServer, uuid: &str) -> Promise;
 
+    #[wasm_bindgen(method, js_name = getPrimaryServices)]
+    fn get_primary_services(this: &BluetoothRemoteGattServer) -> Promise;
+
     #[wasm_bindgen(js_name = BluetoothRemoteGattService)]
     type BluetoothRemoteGattService;
+
+    #[wasm_bindgen(method, getter)]
+    fn uuid(this: &BluetoothRemoteGattService) -> String;
 
     #[wasm_bindgen(method, js_name = getCharacteristic)]
     fn get_characteristic(this: &BluetoothRemoteGattService, uuid: &str) -> Promise;
 
+    #[wasm_bindgen(method, js_name = getCharacteristics)]
+    fn get_characteristics(this: &BluetoothRemoteGattService) -> Promise;
+
     #[wasm_bindgen(js_name = BluetoothRemoteGattCharacteristic, extends = web_sys::EventTarget)]
     #[derive(Clone)]
     pub type BluetoothRemoteGattCharacteristic;
+
+    #[wasm_bindgen(method, getter)]
+    fn uuid(this: &BluetoothRemoteGattCharacteristic) -> String;
 
     #[wasm_bindgen(method, getter)]
     fn properties(this: &BluetoothRemoteGattCharacteristic) -> BluetoothCharacteristicProperties;
@@ -101,6 +118,9 @@ extern "C" {
 
     #[wasm_bindgen(method, getter, js_name = writeWithoutResponse)]
     fn write_without_response(this: &BluetoothCharacteristicProperties) -> bool;
+
+    #[wasm_bindgen(method, getter)]
+    fn notify(this: &BluetoothCharacteristicProperties) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +199,40 @@ pub async fn sleep_ms(ms: u32) {
         }
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Lists previously permitted Web Bluetooth devices via `navigator.bluetooth.getDevices()`
+/// when supported by the browser. Never prompts the user.
+pub async fn list_permitted_devices() -> Vec<BluetoothDevice> {
+    let Some(bt) = navigator_bluetooth() else {
+        return Vec::new();
+    };
+    let Ok(fn_val) = Reflect::get(&bt, &JsValue::from_str("getDevices")) else {
+        return Vec::new();
+    };
+    let Ok(get_devices) = fn_val.dyn_into::<Function>() else {
+        return Vec::new();
+    };
+    let Ok(promise_val) = get_devices.call0(&bt) else {
+        return Vec::new();
+    };
+    let Ok(promise) = promise_val.dyn_into::<Promise>() else {
+        return Vec::new();
+    };
+    let Ok(res) = JsFuture::from(promise).await else {
+        return Vec::new();
+    };
+    let Ok(arr) = res.dyn_into::<Array>() else {
+        return Vec::new();
+    };
+    let mut devices = Vec::with_capacity(arr.length() as usize);
+    for i in 0..arr.length() {
+        let val = arr.get(i);
+        if !val.is_undefined() && !val.is_null() {
+            devices.push(val.unchecked_into::<BluetoothDevice>());
+        }
+    }
+    devices
 }
 
 fn optional_services() -> Array {
@@ -274,15 +328,60 @@ async fn get_service_chars(
     Some((w, n))
 }
 
+/// Fallback scanner mirroring `segway_ble_client.find_characteristics`: inspect any
+/// `6e4000xx` primary service and pick its writable and notifiable characteristics.
+async fn find_fallback_uart_chars(
+    server: &BluetoothRemoteGattServer,
+) -> Option<(
+    String,
+    String,
+    String,
+    BluetoothRemoteGattCharacteristic,
+    BluetoothRemoteGattCharacteristic,
+)> {
+    let svcs_val = JsFuture::from(server.get_primary_services()).await.ok()?;
+    let svcs: Array = svcs_val.dyn_into().ok()?;
+    for i in 0..svcs.length() {
+        let svc: BluetoothRemoteGattService = svcs.get(i).unchecked_into();
+        let svc_uuid = svc.uuid().to_ascii_lowercase();
+        if !svc_uuid.contains("6e4000") {
+            continue;
+        }
+        let Ok(chars_val) = JsFuture::from(svc.get_characteristics()).await else {
+            continue;
+        };
+        let Ok(chars) = chars_val.dyn_into::<Array>() else {
+            continue;
+        };
+        let mut found_w: Option<BluetoothRemoteGattCharacteristic> = None;
+        let mut found_n: Option<BluetoothRemoteGattCharacteristic> = None;
+        for j in 0..chars.length() {
+            let ch: BluetoothRemoteGattCharacteristic = chars.get(j).unchecked_into();
+            let props = ch.properties();
+            if found_w.is_none() && (props.write() || props.write_without_response()) {
+                found_w = Some(ch.clone());
+            }
+            if found_n.is_none() && props.notify() {
+                found_n = Some(ch);
+            }
+        }
+        if let (Some(w), Some(n)) = (found_w, found_n) {
+            return Some((svc_uuid, w.uuid(), n.uuid(), w, n));
+        }
+    }
+    None
+}
+
 async fn read_gatt_device_name(server: &BluetoothRemoteGattServer) -> Option<String> {
     let svc: BluetoothRemoteGattService = JsFuture::from(server.get_primary_service(GENERIC_ACCESS))
         .await
         .ok()?
         .unchecked_into();
-    let ch: BluetoothRemoteGattCharacteristic = JsFuture::from(svc.get_characteristic(GATT_DEVICE_NAME))
-        .await
-        .ok()?
-        .unchecked_into();
+    let ch: BluetoothRemoteGattCharacteristic =
+        JsFuture::from(svc.get_characteristic(GATT_DEVICE_NAME))
+            .await
+            .ok()?
+            .unchecked_into();
     let val = JsFuture::from(ch.read_value()).await.ok()?;
     let dv: DataView = val.dyn_into().ok()?;
     let mut bytes = vec![0u8; dv.byte_length()];
@@ -291,12 +390,44 @@ async fn read_gatt_device_name(server: &BluetoothRemoteGattServer) -> Option<Str
     }
     let name: String = bytes
         .into_iter()
-        .filter(|&b| b != 0)
+        .filter(|&b| b != 0 && (0x20..=0x7e).contains(&b))
         .map(|b| b as char)
         .collect::<String>()
         .trim()
         .to_string();
     if name.is_empty() { None } else { Some(name) }
+}
+
+/// Orders candidate BLE names so the key most likely to be the scooter's serial
+/// number is tried first during `PRE_COMM`.
+fn order_name_candidates(gatt_name: Option<String>, adv_name: Option<String>) -> Vec<String> {
+    let clean = |opt: Option<String>| {
+        opt.map(|s| s.replace('\0', "").trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let g = clean(gatt_name);
+    let a = clean(adv_name);
+
+    let g_is_sn = g.as_deref().is_some_and(|n| match_model_by_sn(n).is_some());
+    let a_is_sn = a.as_deref().is_some_and(|n| match_model_by_sn(n).is_some());
+
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<String>, s: Option<String>| {
+        if let Some(val) = s {
+            if !out.iter().any(|existing| existing == &val) {
+                out.push(val);
+            }
+        }
+    };
+
+    if a_is_sn && !g_is_sn {
+        push_unique(&mut out, a);
+        push_unique(&mut out, g);
+    } else {
+        push_unique(&mut out, g);
+        push_unique(&mut out, a);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +504,11 @@ impl RxState {
         }
     }
 
+    fn drain(&mut self) {
+        self.rx_buf.clear();
+        self.queue.clear();
+    }
+
     fn close(&mut self, reason: String) {
         if self.closed {
             return;
@@ -389,7 +525,8 @@ pub struct WebBleTransport {
     pub device: BluetoothDevice,
     pub server: BluetoothRemoteGattServer,
     pub bt_name: String,
-    pub service_label: &'static str,
+    pub name_candidates: Vec<String>,
+    pub service_label: String,
     pub write_mode_label: &'static str,
     write_char: BluetoothRemoteGattCharacteristic,
     notify_char: BluetoothRemoteGattCharacteristic,
@@ -405,6 +542,7 @@ impl WebBleTransport {
     pub async fn connect(
         device: BluetoothDevice,
         fragment_size: usize,
+        write_mode: WriteMode,
         on_event: Rc<RefCell<dyn FnMut(HandshakeEvent)>>,
         on_disconnect: Rc<dyn Fn()>,
     ) -> Result<Self, String> {
@@ -416,16 +554,33 @@ impl WebBleTransport {
             .map_err(|e| format!("GATT connect failed: {}", js_err_string(&e)))?
             .unchecked_into();
 
-        // Prefer Nordic UART first (verified on Max G3 1CGBF2620C0838), fall back to Ninebot Custom.
+        // Prefer Nordic UART first (verified on Max G3 1CGBF2620C0838), then Ninebot Custom,
+        // then any exposed 6e4000xx UART-like service.
         let (service_label, svc_uuid, write_uuid, notify_uuid, write_char, notify_char) =
             if let Some((w, n)) =
                 get_service_chars(&server, NORDIC_SERVICE, NORDIC_WRITE, NORDIC_NOTIFY).await
             {
-                ("Nordic UART", NORDIC_SERVICE, NORDIC_WRITE, NORDIC_NOTIFY, w, n)
+                (
+                    "Nordic UART".to_string(),
+                    NORDIC_SERVICE.to_string(),
+                    NORDIC_WRITE.to_string(),
+                    NORDIC_NOTIFY.to_string(),
+                    w,
+                    n,
+                )
             } else if let Some((w, n)) =
                 get_service_chars(&server, NB_SERVICE, NB_WRITE, NB_NOTIFY).await
             {
-                ("Ninebot Custom", NB_SERVICE, NB_WRITE, NB_NOTIFY, w, n)
+                (
+                    "Ninebot Custom".to_string(),
+                    NB_SERVICE.to_string(),
+                    NB_WRITE.to_string(),
+                    NB_NOTIFY.to_string(),
+                    w,
+                    n,
+                )
+            } else if let Some((svc_u, w_u, n_u, w, n)) = find_fallback_uart_chars(&server).await {
+                ("UART Fallback".to_string(), svc_u, w_u, n_u, w, n)
             } else {
                 server.disconnect();
                 return Err("No compatible Ninebot BLE service found on this device.".into());
@@ -434,9 +589,11 @@ impl WebBleTransport {
         let props = write_char.properties();
         let can_write = props.write();
         let can_write_nr = props.write_without_response();
-        // Match segway_ble_client.py, ble_transport.dart, and the official Segway app
-        // (btsnoop_hci.log: 325/325 ATT 0x52 WRITE_CMD): prefer writeWithoutResponse.
-        let use_write_no_response = can_write_nr || !can_write;
+        let use_write_no_response = match write_mode {
+            WriteMode::WithResponse => !can_write && can_write_nr,
+            WriteMode::WithoutResponse => can_write_nr || !can_write,
+            WriteMode::Auto => can_write_nr || !can_write,
+        };
         let write_mode_label = if use_write_no_response {
             "writeWithoutResponse"
         } else {
@@ -484,7 +641,7 @@ impl WebBleTransport {
             on_disconnect();
         });
 
-        // Attach listeners BEFORE enabling notifications so no immediate notification is dropped.
+        // Attach listeners BEFORE enabling notifications so no immediate packet is dropped.
         let _ = device.add_event_listener_with_callback(
             "gattserverdisconnected",
             disconnect_cb.as_ref().unchecked_ref(),
@@ -512,24 +669,29 @@ impl WebBleTransport {
 
         let adv_name = device.name();
         let gatt_name = read_gatt_device_name(&server).await;
+        let name_candidates = order_name_candidates(gatt_name.clone(), adv_name.clone());
 
-        // Allow firmware to settle and drain any stale notifications queued on connect.
-        sleep_ms(180).await;
-        {
-            let mut st = rx.borrow_mut();
-            st.rx_buf.clear();
-            st.queue.clear();
-        }
+        on_event.borrow_mut()(HandshakeEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "BLE names: gatt={gatt_name:?}, adv={adv_name:?}, order={name_candidates:?}"
+            ),
+        });
 
-        let bt_name = gatt_name
-            .or(adv_name)
-            .filter(|s| !s.is_empty())
+        // Let firmware settle and drop stale notifications queued on connect.
+        sleep_ms(200).await;
+        rx.borrow_mut().drain();
+
+        let bt_name = name_candidates
+            .first()
+            .cloned()
             .ok_or_else(|| "Could not read device serial name from scooter.".to_string())?;
 
         Ok(Self {
             device,
             server,
             bt_name,
+            name_candidates,
             service_label,
             write_mode_label,
             write_char,
@@ -591,7 +753,11 @@ impl Transport for WebBleTransport {
                 if let Ok(st) = self.rx.try_borrow() {
                     st.emit(HandshakeEvent::Log {
                         level: LogLevel::Error,
-                        msg: format!("GATT write init failed chunk {}/{total} ({}B): {msg}", idx + 1, chunk.len()),
+                        msg: format!(
+                            "GATT write init failed chunk {}/{total} ({}B): {msg}",
+                            idx + 1,
+                            chunk.len()
+                        ),
                     });
                 }
                 HandshakeError::Transport(msg)
@@ -601,19 +767,27 @@ impl Transport for WebBleTransport {
                 if let Ok(st) = self.rx.try_borrow() {
                     st.emit(HandshakeEvent::Log {
                         level: LogLevel::Error,
-                        msg: format!("GATT write failed chunk {}/{total} ({}B): {msg}", idx + 1, chunk.len()),
+                        msg: format!(
+                            "GATT write failed chunk {}/{total} ({}B): {msg}",
+                            idx + 1,
+                            chunk.len()
+                        ),
                     });
                 }
                 HandshakeError::Transport(msg)
             })?;
             if idx + 1 < total {
-                sleep_ms(10).await;
+                sleep_ms(15).await;
             }
         }
         if let Ok(st) = self.rx.try_borrow() {
             st.emit(HandshakeEvent::Log {
                 level: LogLevel::Info,
-                msg: format!("GATT write ok ({}B in {total} chunk(s), {})", data.len(), self.write_mode_label),
+                msg: format!(
+                    "GATT write ok ({}B in {total} chunk(s), {})",
+                    data.len(),
+                    self.write_mode_label
+                ),
             });
         }
         Ok(())
@@ -663,6 +837,12 @@ impl Transport for WebBleTransport {
         }
         drop(timer_cb);
         res
+    }
+
+    fn drain_rx(&mut self) {
+        if let Ok(mut st) = self.rx.try_borrow_mut() {
+            st.drain();
+        }
     }
 
     fn is_closed(&self) -> bool {
