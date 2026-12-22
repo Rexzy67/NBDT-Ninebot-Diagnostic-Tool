@@ -21,11 +21,12 @@ use crate::ble::{
     is_secure_context, is_user_cancel, js_err_string, list_permitted_devices, request_scooter,
     web_bluetooth_supported, BluetoothDevice, BluetoothRemoteGattServer, WebBleTransport,
 };
-use crate::boards::{describe_roles, match_model_by_sn, BoardRoles};
-use crate::crypto::{bytes_to_hex, hex_to_bytes, NbCrypto};
+use crate::boards::{describe_roles, match_model_by_sn, BoardRoles, SN_PREFIXES};
+use crate::crypto::{bytes_to_hex, hex_to_bytes, sha256, NbCrypto};
 use crate::handshake::{
-    handshake_with_candidates, read_dashboard, read_extended_hardware, HandshakeConfig,
-    HandshakeError, Transport,
+    change_region_serial, flash_firmware_iap, handshake_with_candidates, probe_register,
+    read_dashboard, read_extended_hardware, FlashProgress, HandshakeConfig, HandshakeError,
+    Transport,
 };
 use crate::model::{
     DashboardData, ExtendedHardware, FirmwareVersions, HandshakeEvent, LogLevel, Prefs,
@@ -149,11 +150,13 @@ fn demo_dashboard_data() -> DashboardData {
             fun_display_bool4: Some(0x0040),
             fun_display_bool5: Some(0x0000),
             cipher: Some("tea".into()),
+            transport_cipher: Some("Encryption2 (AES-128 CTR + CBC-MAC)".into()),
             has_unique_encryption: Some(true),
             flashing_unrestricted: Some(true),
             vcu_uid: Some("FF0000000000000000000001".into()),
             mcu_uid: Some("FF0000000000000000000002".into()),
             random_register: Some("6366772E7368".into()),
+            uid_source: Some("Demo sample".into()),
             captured_at: Some("Demo sample".into()),
         },
     }
@@ -183,8 +186,23 @@ struct AppState {
     busy_op: bool,
     diagnostics_open: bool,
     hw_details_open: bool,
+    mobile_menu_open: bool,
     confirm_clear_keys: bool,
     settings_notice: Option<String>,
+    probe_board: String,
+    probe_reg: String,
+    probe_len: String,
+    probe_result: Option<String>,
+    region_target_prefix: String,
+    region_confirm: bool,
+    region_status: Option<(bool, String)>,
+    flash_target: u8,
+    flash_file_name: Option<String>,
+    flash_file_bytes: Option<Vec<u8>>,
+    flash_file_sha256: Option<String>,
+    flash_ack_risk: bool,
+    flash_progress: Option<FlashProgress>,
+    flash_result: Option<(bool, String)>,
 }
 
 impl AppState {
@@ -205,8 +223,23 @@ impl AppState {
             busy_op: false,
             diagnostics_open: false,
             hw_details_open: false,
+            mobile_menu_open: false,
             confirm_clear_keys: false,
             settings_notice: None,
+            probe_board: "0x16".into(),
+            probe_reg: "0xDA".into(),
+            probe_len: "12".into(),
+            probe_result: None,
+            region_target_prefix: String::new(),
+            region_confirm: false,
+            region_status: None,
+            flash_target: 0x16,
+            flash_file_name: None,
+            flash_file_bytes: None,
+            flash_file_sha256: None,
+            flash_ack_risk: false,
+            flash_progress: None,
+            flash_result: None,
         }
     }
 
@@ -343,6 +376,9 @@ const SVG_GAUGE: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stro
 const SVG_LOGOUT: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>"#;
 const SVG_GEAR: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#;
 const SVG_FLASK: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2v7.31L4.88 18.2A2 2 0 0 0 6.6 21h10.8a2 2 0 0 0 1.72-2.8L14 9.31V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></svg>"#;
+const SVG_MENU: &str = r#"<svg class="ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>"#;
+const SVG_CLOSE: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"#;
+const SVG_CHIP: &str = r#"<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>"#;
 
 fn screen_title(screen: &Screen, dash_tab: DashTab) -> &'static str {
     match screen {
@@ -357,15 +393,24 @@ fn screen_title(screen: &Screen, dash_tab: DashTab) -> &'static str {
 
 fn switch_dash_tab(root: &Element, state: &Rc<RefCell<AppState>>, next: DashTab) {
     if state.borrow().dash_tab == next {
+        if state.borrow().mobile_menu_open {
+            state.borrow_mut().mobile_menu_open = false;
+            render(root, state);
+        }
         return;
     }
+    state.borrow_mut().mobile_menu_open = false;
     if let Some(view) = doc().query_selector(".page-view").ok().flatten() {
         let _ = view.class_list().add_1("fade-out");
         let r = root.clone();
         let st_rc = Rc::clone(state);
         spawn_local(async move {
             crate::ble::sleep_ms(115).await;
-            st_rc.borrow_mut().dash_tab = next;
+            let mut st = st_rc.borrow_mut();
+            st.dash_tab = next;
+            st.confirm_clear_keys = false;
+            st.settings_notice = None;
+            drop(st);
             render(&r, &st_rc);
         });
     } else {
@@ -997,6 +1042,222 @@ fn start_extended_read_flow(root: Element, state: Rc<RefCell<AppState>>) {
     });
 }
 
+fn parse_hex_u8(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    let s = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    u8::from_str_radix(s, 16).ok()
+}
+
+fn start_register_probe(root: Element, state: Rc<RefCell<AppState>>) {
+    let (conn_opt, board_s, reg_s, len_s) = {
+        let mut st = state.borrow_mut();
+        if st.busy_op {
+            return;
+        }
+        let Some(conn) = st.conn.take() else {
+            st.probe_result = Some("Connect to a live scooter first to probe registers.".into());
+            drop(st);
+            render(&root, &state);
+            return;
+        };
+        st.busy_op = true;
+        st.probe_result = Some("Reading…".into());
+        (conn, st.probe_board.clone(), st.probe_reg.clone(), st.probe_len.clone())
+    };
+    render(&root, &state);
+
+    let board = parse_hex_u8(&board_s).unwrap_or(0x16);
+    let reg = parse_hex_u8(&reg_s).unwrap_or(0xda);
+    let read_len = len_s.trim().parse::<u8>().unwrap_or(12).clamp(1, 32);
+
+    spawn_local(async move {
+        let mut conn = conn_opt;
+        let res = {
+            let mut emit = |ev: HandshakeEvent| handle_event(&root, &state, ev);
+            probe_register(&mut conn.transport, &mut conn.crypto, board, reg, read_len, conn.gen, &mut emit).await
+        };
+        let mut st = state.borrow_mut();
+        st.busy_op = false;
+        match res {
+            Ok(Some(bytes)) => {
+                let hex = bytes_to_hex(&bytes).to_ascii_uppercase();
+                let ascii: String = bytes
+                    .iter()
+                    .map(|&b| if (0x20..=0x7e).contains(&b) { b as char } else { '.' })
+                    .collect();
+                st.probe_result = Some(format!(
+                    "0x{board:02X}:0x{reg:02X} ({}B) = {hex}  |  ascii: {ascii}",
+                    bytes.len()
+                ));
+                st.conn = Some(conn);
+            }
+            Ok(None) => {
+                st.probe_result = Some(format!(
+                    "0x{board:02X}:0x{reg:02X} returned no READ_RESP (unsupported or blocked)."
+                ));
+                st.conn = Some(conn);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if conn.transport.is_closed() {
+                    conn.transport.disconnect();
+                    st.screen = Screen::Home;
+                    st.error = Some(msg.clone());
+                } else {
+                    st.conn = Some(conn);
+                }
+                st.probe_result = Some(format!("Probe error: {msg}"));
+            }
+        }
+        drop(st);
+        render(&root, &state);
+    });
+}
+
+fn start_region_change_flow(root: Element, state: Rc<RefCell<AppState>>, new_sn: String) {
+    let conn_opt = {
+        let mut st = state.borrow_mut();
+        if st.busy_op {
+            return;
+        }
+        let Some(conn) = st.conn.take() else {
+            return;
+        };
+        st.busy_op = true;
+        st.region_status = None;
+        conn
+    };
+    render(&root, &state);
+
+    spawn_local(async move {
+        let mut conn = conn_opt;
+        let res = {
+            let mut emit = |ev: HandshakeEvent| handle_event(&root, &state, ev);
+            change_region_serial(
+                &mut conn.transport,
+                &mut conn.crypto,
+                &conn.roles,
+                conn.gen,
+                &new_sn,
+                &mut emit,
+            )
+            .await
+        };
+        let mut st = state.borrow_mut();
+        st.busy_op = false;
+        st.region_confirm = false;
+        match res {
+            Ok((true, readback)) => {
+                conn.sn_str = readback.clone();
+                if let Screen::Dashboard { data, .. } = &mut st.screen {
+                    data.ident.serial_number = readback.clone();
+                    data.ident.model = match_model_by_sn(&readback).or(data.ident.model.clone());
+                }
+                st.conn = Some(conn);
+                st.region_status = Some((
+                    true,
+                    format!("Region updated and verified ({readback}). Power-cycle the scooter to apply."),
+                ));
+            }
+            Ok((false, readback)) => {
+                st.conn = Some(conn);
+                st.region_status = Some((
+                    false,
+                    format!(
+                        "Scooter rejected or ignored the serial write (read back: {readback}). Stock X3 firmware blocks BLE region changes and requires ST-Link."
+                    ),
+                ));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if conn.transport.is_closed() {
+                    conn.transport.disconnect();
+                    st.screen = Screen::Home;
+                    st.error = Some(msg.clone());
+                } else {
+                    st.conn = Some(conn);
+                }
+                st.region_status = Some((false, format!("Region change failed: {msg}")));
+            }
+        }
+        drop(st);
+        render(&root, &state);
+    });
+}
+
+fn start_flash_flow(root: Element, state: Rc<RefCell<AppState>>) {
+    let (conn_opt, target, fw_opt, cancel_flag) = {
+        let mut st = state.borrow_mut();
+        if st.busy_op {
+            return;
+        }
+        let Some(fw) = st.flash_file_bytes.clone() else {
+            return;
+        };
+        let Some(conn) = st.conn.take() else {
+            return;
+        };
+        let flag = Rc::new(Cell::new(false));
+        st.busy_op = true;
+        st.active_cancel = Some(Rc::clone(&flag));
+        st.flash_result = None;
+        st.flash_progress = Some(FlashProgress {
+            stage: "begin",
+            done: 0,
+            total: (fw.len() + 127) / 128,
+        });
+        (conn, st.flash_target, Some(fw), flag)
+    };
+    render(&root, &state);
+
+    spawn_local(async move {
+        let mut conn = conn_opt;
+        let fw = fw_opt.unwrap_or_default();
+        let res = {
+            let mut emit = |ev: HandshakeEvent| handle_event(&root, &state, ev);
+            let mut on_prog = |prog: FlashProgress| {
+                state.borrow_mut().flash_progress = Some(prog);
+                render(&root, &state);
+            };
+            flash_firmware_iap(
+                &mut conn.transport,
+                &mut conn.crypto,
+                target,
+                &fw,
+                conn.gen,
+                &cancel_flag,
+                &mut on_prog,
+                &mut emit,
+            )
+            .await
+        };
+        let mut st = state.borrow_mut();
+        st.busy_op = false;
+        st.active_cancel = None;
+        match res {
+            Ok(()) => {
+                st.conn = Some(conn);
+                st.flash_result = Some((
+                    true,
+                    "IAP transfer, verify, and reset completed. Power-cycle your scooter and reconnect to verify versions.".into(),
+                ));
+            }
+            Err(msg) => {
+                if conn.transport.is_closed() {
+                    conn.transport.disconnect();
+                    st.screen = Screen::Home;
+                    st.error = Some(msg.clone());
+                } else {
+                    st.conn = Some(conn);
+                }
+                st.flash_result = Some((false, msg));
+            }
+        }
+        drop(st);
+        render(&root, &state);
+    });
+}
+
 fn disconnect_now(root: &Element, state: &Rc<RefCell<AppState>>) {
     let mut st = state.borrow_mut();
     if let Some(flag) = st.active_cancel.take() {
@@ -1285,12 +1546,12 @@ fn render_header(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
         }
     } else {
         // External redirect to GitHub Wiki
-        let wiki_link = el("a", "header-link header-link-anchor");
+        let wiki_link = el("a", "header-link");
         let _ = wiki_link.set_attribute("href", WIKI_URL);
         let _ = wiki_link.set_attribute("target", "_blank");
         let _ = wiki_link.set_attribute("rel", "noopener noreferrer");
         append(&wiki_link, &svg_el("", SVG_HELP));
-        append(&wiki_link, &text_el("span", "header-link-label", "Troubleshooting & Guides"));
+        append(&wiki_link, &text_el("span", "header-link-label", "Guides"));
         append(&actions, &wiki_link);
     }
 
@@ -1304,7 +1565,7 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
 
     // Heading
     let heading = el("div", "connect-heading");
-    append(&heading, &text_el("h1", "page-title", "Pick your scooter"));
+    append(&heading, &text_el("h1", "page-title", "Connect"));
     append(
         &heading,
         &text_el("p", "page-sub", "Choose a nearby e-scooter to connect over Bluetooth."),
@@ -1450,9 +1711,9 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
             let card = el("article", "device-card");
             let top = el("div", "device-card-top");
             let left = el("div", "");
-            append(&left, &text_el("div", "device-sn", &name));
+            append(&left, &text_el("div", "device-model", &model_name));
             let info_row = el("div", "device-info-row");
-            append(&info_row, &text_el("span", "device-model", &model_name));
+            append(&info_row, &text_el("span", "device-sn", &name));
             if let Some(reg) = region_code {
                 append(&info_row, &text_el("span", "region-badge", &reg));
             }
@@ -1461,7 +1722,7 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
             if has_key {
                 let kb = el("span", "key-saved-badge");
                 append(&kb, &svg_el("", SVG_KEY));
-                append(&kb, &text_el("span", "", "KEY SAVED"));
+                append(&kb, &text_el("span", "", "Key saved"));
                 append(&top, &kb);
             }
             append(&card, &top);
@@ -1503,9 +1764,9 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
             let card = el("article", "device-card");
             let top = el("div", "device-card-top");
             let left = el("div", "");
-            append(&left, &text_el("div", "device-sn", &name));
+            append(&left, &text_el("div", "device-model", &model_name));
             let info_row = el("div", "device-info-row");
-            append(&info_row, &text_el("span", "device-model", &model_name));
+            append(&info_row, &text_el("span", "device-sn", &name));
             if let Some(reg) = region_code {
                 append(&info_row, &text_el("span", "region-badge", &reg));
             }
@@ -1514,7 +1775,7 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
             if has_key {
                 let kb = el("span", "key-saved-badge");
                 append(&kb, &svg_el("", SVG_KEY));
-                append(&kb, &text_el("span", "", "KEY SAVED"));
+                append(&kb, &text_el("span", "", "Key saved"));
                 append(&top, &kb);
             }
             append(&card, &top);
@@ -1522,20 +1783,10 @@ fn render_connect_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
             let foot = el("div", "device-card-foot");
             let sig = el("div", "device-signal");
             append(&sig, &svg_el("", SVG_BT_SM));
-            append(&sig, &text_el("span", "", "Select via Bluetooth picker"));
+            append(&sig, &text_el("span", "", "Connect"));
             append(&foot, &sig);
 
             let d_acts = el("div", "device-actions");
-            let f_root = root.clone();
-            let f_state = Rc::clone(state);
-            let f_name = name.clone();
-            append(
-                &d_acts,
-                &button("Forget", "btn btn-sm btn-ghost", move || {
-                    delete_session(&f_name);
-                    render(&f_root, &f_state);
-                }),
-            );
             let c_root = root.clone();
             let c_state = Rc::clone(state);
             let conn_btn = icon_button(SVG_ARROW_RIGHT, "Connect", true, "btn btn-sm", move || {
@@ -1578,45 +1829,110 @@ fn render_privacy_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
         &text_el(
             "p",
             "page-sub",
-            "NBDT runs entirely inside your browser with no backend servers or tracking.",
+            "How NBDT / NBDTools handles data, local storage, Bluetooth permissions, and liability.",
         ),
     );
     append(&wrap, &heading);
 
-    let grid = el("div", "guide-grid");
+    let doc_el = el("article", "doc-article");
+    let meta = el("div", "doc-meta");
+    append(&meta, &text_el("span", "", "NBDTools / NBDT"));
+    append(&meta, &text_el("span", "footer-sep", "|"));
+    append(&meta, &text_el("span", "", &format!("Version {BUILD_VERSION}")));
+    append(&meta, &text_el("span", "footer-sep", "|"));
+    append(&meta, &text_el("span", "", "Client-side application"));
+    append(&doc_el, &meta);
 
-    let c1 = el("section", "guide-card");
-    append(&c1, &text_el("h2", "guide-title", "No remote data collection"));
+    let add_sec = |parent: &Element, title: &str, paragraphs: &[&str]| {
+        let s = el("section", "doc-section");
+        append(&s, &text_el("h2", "doc-h2", title));
+        for p in paragraphs {
+            append(&s, &text_el("p", "doc-p", p));
+        }
+        append(parent, &s);
+    };
+
+    add_sec(
+        &doc_el,
+        "1. Overview & Local-Only Architecture",
+        &[
+            "NBDT (Ninebot Diagnostic Tool, branded as NBDTools) operates entirely inside your web browser using Rust compiled to WebAssembly and the Web Bluetooth API. There is no NBDT backend server, account system, telemetry endpoint, or database.",
+            "All cryptographic operations (Encryption2 key derivation, AES-128 CTR, and CBC-MAC verification), register reads, and diagnostics execute strictly on your device.",
+        ],
+    );
+
+    add_sec(
+        &doc_el,
+        "2. Data We Do Not Collect",
+        &[
+            "NBDT does not collect, transmit, sell, or share scooter serial numbers, hardware UIDs, pairing keys, mileage, battery statistics, location data, IP addresses, or usage analytics. No tracking cookies or third-party analytics scripts are included in the application.",
+        ],
+    );
+
+    add_sec(
+        &doc_el,
+        "3. Local Browser Storage",
+        &[
+            "When \"Remember pairing keys\" is enabled in Settings, NBDT stores pairing keys and basic scooter identification metadata (Bluetooth name, model, region, serial prefix, and timestamp) inside your browser's localStorage under the keys nbdt.sessions.v1 and nbdt.prefs.v4.",
+            "This data remains on your device until you remove an individual entry, use \"Clear all remembered pairing codes\" in Settings, or clear site data in your browser.",
+        ],
+    );
+
+    add_sec(
+        &doc_el,
+        "4. Web Bluetooth Permissions",
+        &[
+            "Access to nearby Bluetooth devices is controlled by your browser's native Web Bluetooth permission prompt. NBDT can only communicate with devices you explicitly select or have previously permitted through your browser.",
+        ],
+    );
+
+    add_sec(
+        &doc_el,
+        "5. Firmware Files & Diagnostic Logs",
+        &[
+            "Firmware files selected in the Flash tab are read solely in browser memory to compute their SHA-256 digest and send IAP blocks directly to your scooter over Bluetooth. They are never uploaded anywhere.",
+            "When diagnostic logs are copied manually from the Diagnostics drawer, auth challenges and pairing keys are redacted automatically when log redaction is enabled. Always review copied output before sharing publicly.",
+        ],
+    );
+
+    add_sec(
+        &doc_el,
+        "6. Third-Party Services & Links",
+        &[
+            "The interface loads typography stylesheets from Google Fonts (Inter and JetBrains Mono). External links such as GitHub, the GitHub Wiki, and Discord are governed by their respective third-party privacy policies once opened.",
+        ],
+    );
+
+    let disc = el("section", "doc-section");
+    append(&disc, &text_el("h2", "doc-h2", "7. Disclaimer of Warranty & Limitation of Liability"));
+    let callout = el("div", "doc-callout");
     append(
-        &c1,
+        &callout,
         &text_el(
             "p",
-            "guide-body",
-            "Scooter serial numbers, telemetry, pairing keys, and diagnostic logs never leave your device. There are no analytics scripts, cookies, or external API calls during Bluetooth sessions.",
+            "doc-p",
+            "THIS SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.",
         ),
     );
-    append(&grid, &c1);
-
-    let c2 = el("section", "guide-card");
-    append(&c2, &text_el("h2", "guide-title", "Local browser storage"));
     append(
-        &c2,
+        &callout,
         &text_el(
             "p",
-            "guide-body",
-            "When \"Remember pairing key\" is enabled, NBDT stores session metadata and your scooter's pairing key in localStorage so you can reconnect without re-pairing. You can delete any saved entry or disable storage anytime.",
+            "doc-p",
+            "By using NBDT / NBDTools, you acknowledge that diagnostic, region-change, and firmware-flashing operations carry inherent risk. The authors and contributors accept no responsibility or liability for any damage, bricked controllers, data loss, voided warranties, personal injury, or legal consequences resulting from use or misuse of this software.",
         ),
     );
-    append(&grid, &c2);
+    append(&disc, &callout);
+    append(&doc_el, &disc);
 
-    append(&wrap, &grid);
+    append(&wrap, &doc_el);
 
-    let back_row = el("div", "list-foot-note");
+    let back_row = el("div", "doc-actions");
     let b_root = root.clone();
     let b_state = Rc::clone(state);
     append(
         &back_row,
-        &button("Back to Connect screen", "btn btn-sm", move || {
+        &button("Back to Connect", "btn btn-sm", move || {
             navigate(&b_root, &b_state, Screen::Home);
         }),
     );
@@ -1627,79 +1943,127 @@ fn render_privacy_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Eleme
 fn render_licenses_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     let wrap = el("div", "");
     let heading = el("div", "connect-heading");
-    append(&heading, &text_el("h1", "page-title", "Open Source Licenses & Credits"));
+    append(&heading, &text_el("h1", "page-title", "Open Source Licenses"));
     append(
         &heading,
         &text_el(
             "p",
             "page-sub",
-            "Third-party references and open-source software used in NBDT.",
+            "Attribution, protocol references, and third-party open-source packages used in NBDT.",
         ),
     );
     append(&wrap, &heading);
 
-    let grid = el("div", "guide-grid");
+    let doc_el = el("article", "doc-article");
+    let meta = el("div", "doc-meta");
+    append(&meta, &text_el("span", "", "NBDTools / NBDT"));
+    append(&meta, &text_el("span", "footer-sep", "|"));
+    append(&meta, &text_el("span", "", "MIT License"));
+    append(&meta, &text_el("span", "footer-sep", "|"));
+    append(&meta, &text_el("span", "", &format!("Version {BUILD_VERSION}")));
+    append(&doc_el, &meta);
 
-    let c1 = el("section", "guide-card");
-    append(&c1, &text_el("h2", "guide-title", "NBDT / NBDTools (MIT License)"));
-    let p1 = el("p", "guide-body");
-    append(&p1, &ext_link("NBDT", REPO_URL, "license-link"));
+    // 1. Project license
+    let s1 = el("section", "doc-section");
+    append(&s1, &text_el("h2", "doc-h2", "1. NBDT / NBDTools"));
+    let p1 = el("p", "doc-p");
+    append(&p1, &ext_link("NBDT-Ninebot-Diagnostic-Tool-", REPO_URL, "license-link"));
     append(
         &p1,
         &text_el(
             "span",
             "",
-            " is open-source software distributed under the MIT License. Segway and Ninebot are trademarks of their respective owners; NBDT is not affiliated with or endorsed by Segway Inc. or Ninebot.",
+            " is open-source software licensed under the MIT License. Permission is granted to use, copy, modify, and distribute the software subject to the license terms. The software is provided \"as is\", without warranty of any kind.",
         ),
     );
-    append(&c1, &p1);
-    append(&grid, &c1);
+    append(&s1, &p1);
+    append(&doc_el, &s1);
 
-    let c2 = el("section", "guide-card");
-    append(&c2, &text_el("h2", "guide-title", "Protocol & Handshake References"));
-    let ul = el("ul", "guide-list");
+    // 2. Trademark notice
+    let s2 = el("section", "doc-section");
+    append(&s2, &text_el("h2", "doc-h2", "2. Trademarks & Affiliation"));
+    append(
+        &s2,
+        &text_el(
+            "p",
+            "doc-p",
+            "Segway and Ninebot are trademarks of their respective owners. NBDT is an independent, community-developed diagnostic utility and is not affiliated with, endorsed by, or supported by Segway Inc. or Ninebot.",
+        ),
+    );
+    append(&doc_el, &s2);
+
+    // 3. Protocol references
+    let s3 = el("section", "doc-section");
+    append(&s3, &text_el("h2", "doc-h2", "3. Protocol & Handshake References"));
+    let ul = el("ul", "doc-list");
+
     let li1 = el("li", "");
     append(&li1, &ext_link("sfw9/g3-connect", "https://github.com/sfw9/g3-connect", "license-link"));
-    append(&li1, &text_el("span", "", " — reference for the verified MAX G3 Web Bluetooth Encryption2 handshake (single-write 29B ATT frames, chained counters, 500 ms repeat cadence)."));
+    append(&li1, &text_el("span", "", " — reference for the verified Ninebot Max G3 Web Bluetooth Encryption2 handshake (single-write 29-byte ATT frames, chained RX/TX counters, 500 ms repeat cadence)."));
     append(&ul, &li1);
 
     let li2 = el("li", "");
     append(&li2, &ext_link("segway-ninebot-ble-cli", "https://nootnooot.codeberg.page/segway-ninebot-ble/", "license-link"));
-    append(&li2, &text_el("span", "", " (Copyright 2026 NootNooot, Apache License 2.0) — reference Python protocol, board map, and crypto implementation."));
+    append(&li2, &text_el("span", "", " (Copyright 2026 NootNooot, Apache License 2.0) — reference Python protocol documentation, board map, rCPUId (0xDA), and crypto implementation."));
     append(&ul, &li2);
 
-    let li3 = el("li", "");
-    append(&li3, &text_el("span", "", "Rust crates: "));
-    for (i, (name, url)) in [
-        ("serde", "https://crates.io/crates/serde"),
-        ("serde_json", "https://crates.io/crates/serde_json"),
-        ("wasm-bindgen", "https://crates.io/crates/wasm-bindgen"),
-        ("wasm-bindgen-futures", "https://crates.io/crates/wasm-bindgen-futures"),
-        ("js-sys", "https://crates.io/crates/js-sys"),
-        ("web-sys", "https://crates.io/crates/web-sys"),
-        ("futures-channel", "https://crates.io/crates/futures-channel"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        if i > 0 {
-            append(&li3, &text_el("span", "", ", "));
-        }
-        append(&li3, &ext_link(name, url, "license-link"));
+    append(&s3, &ul);
+    append(&doc_el, &s3);
+
+    // 4. Rust crates table
+    let s4 = el("section", "doc-section");
+    append(&s4, &text_el("h2", "doc-h2", "4. Third-Party Rust Crates"));
+    let table = el("table", "doc-table");
+    let thead = el("thead", "");
+    let thr = el("tr", "");
+    append(&thr, &text_el("th", "", "Crate"));
+    append(&thr, &text_el("th", "", "License"));
+    append(&thr, &text_el("th", "", "Role"));
+    append(&thead, &thr);
+    append(&table, &thead);
+
+    let tbody = el("tbody", "");
+    for (name, url, lic, role) in [
+        ("serde", "https://crates.io/crates/serde", "MIT OR Apache-2.0", "Serialization framework"),
+        ("serde_json", "https://crates.io/crates/serde_json", "MIT OR Apache-2.0", "Local storage JSON"),
+        ("wasm-bindgen", "https://crates.io/crates/wasm-bindgen", "MIT OR Apache-2.0", "JS / WASM bindings"),
+        ("wasm-bindgen-futures", "https://crates.io/crates/wasm-bindgen-futures", "MIT OR Apache-2.0", "Async browser runtime"),
+        ("js-sys", "https://crates.io/crates/js-sys", "MIT OR Apache-2.0", "ECMAScript intrinsics"),
+        ("web-sys", "https://crates.io/crates/web-sys", "MIT OR Apache-2.0", "DOM & Web API bindings"),
+        ("futures-channel", "https://crates.io/crates/futures-channel", "MIT OR Apache-2.0", "Async BLE channels"),
+    ] {
+        let tr = el("tr", "");
+        let td1 = el("td", "mono");
+        append(&td1, &ext_link(name, url, "license-link"));
+        append(&tr, &td1);
+        append(&tr, &text_el("td", "", lic));
+        append(&tr, &text_el("td", "", role));
+        append(&tbody, &tr);
     }
-    append(&ul, &li3);
+    append(&table, &tbody);
+    append(&s4, &table);
+    append(&doc_el, &s4);
 
-    append(&c2, &ul);
-    append(&grid, &c2);
+    // 5. Fonts
+    let s5 = el("section", "doc-section");
+    append(&s5, &text_el("h2", "doc-h2", "5. Typography"));
+    let p5 = el("p", "doc-p");
+    append(&p5, &text_el("span", "", "Interface typography uses "));
+    append(&p5, &ext_link("Inter", "https://fonts.google.com/specimen/Inter", "license-link"));
+    append(&p5, &text_el("span", "", " and "));
+    append(&p5, &ext_link("JetBrains Mono", "https://fonts.google.com/specimen/JetBrains+Mono", "license-link"));
+    append(&p5, &text_el("span", "", " under the SIL Open Font License 1.1."));
+    append(&s5, &p5);
+    append(&doc_el, &s5);
 
-    append(&wrap, &grid);
+    append(&wrap, &doc_el);
 
-    let back_row = el("div", "list-foot-note");
+    let back_row = el("div", "doc-actions");
     let b_root = root.clone();
     let b_state = Rc::clone(state);
     append(
         &back_row,
-        &button("Back to Connect screen", "btn btn-sm", move || {
+        &button("Back to Connect", "btn btn-sm", move || {
             navigate(&b_root, &b_state, Screen::Home);
         }),
     );
@@ -1765,16 +2129,31 @@ fn render_dashboard_shell(
     diagnostics_open: bool,
     error: Option<String>,
 ) -> Element {
-    let shell = el("div", "dash-shell");
+    let menu_open = state.borrow().mobile_menu_open;
+    let shell_cls = if menu_open { "dash-shell menu-open" } else { "dash-shell" };
+    let shell = el("div", shell_cls);
 
-    // Sidebar
+    // Mobile backdrop
+    let backdrop = el("div", "sidebar-backdrop");
+    let bd_root = root.clone();
+    let bd_state = Rc::clone(state);
+    let bd_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        bd_state.borrow_mut().mobile_menu_open = false;
+        render(&bd_root, &bd_state);
+    });
+    let _ = backdrop.add_event_listener_with_callback("click", bd_cb.as_ref().unchecked_ref());
+    bd_cb.forget();
+    append(&shell, &backdrop);
+
+    // Sidebar / Mobile drawer
     let sidebar = el("aside", "dash-sidebar");
+    let sb_top = el("div", "sidebar-top-row");
     let sb_brand: HtmlButtonElement = el("button", "sidebar-brand").dyn_into().expect("button");
     sb_brand.set_type("button");
     let logo = el("img", "brand-logo");
     let _ = logo.set_attribute("src", "./nbdtools-logo.png");
     let _ = logo.set_attribute("alt", "NBDTools");
-    let _ = logo.set_attribute("height", "24");
+    let _ = logo.set_attribute("height", "22");
     append(&sb_brand, &logo);
     let b_root = root.clone();
     let b_state = Rc::clone(state);
@@ -1783,7 +2162,22 @@ fn render_dashboard_shell(
     });
     let _ = sb_brand.add_event_listener_with_callback("click", b_cb.as_ref().unchecked_ref());
     b_cb.forget();
-    append(&sidebar, &sb_brand);
+    append(&sb_top, &sb_brand);
+
+    let close_btn: HtmlButtonElement = el("button", "icon-btn mobile-close-btn").dyn_into().expect("button");
+    close_btn.set_type("button");
+    let _ = close_btn.set_attribute("aria-label", "Close navigation menu");
+    append(&close_btn, &svg_el("", SVG_CLOSE));
+    let cl_root = root.clone();
+    let cl_state = Rc::clone(state);
+    let cl_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        cl_state.borrow_mut().mobile_menu_open = false;
+        render(&cl_root, &cl_state);
+    });
+    let _ = close_btn.add_event_listener_with_callback("click", cl_cb.as_ref().unchecked_ref());
+    cl_cb.forget();
+    append(&sb_top, &close_btn);
+    append(&sidebar, &sb_top);
 
     let nav = el("nav", "sidebar-nav");
     for (item_tab, icon, label) in [
@@ -1813,6 +2207,7 @@ fn render_dashboard_shell(
     append(
         &sidebar,
         &icon_button(SVG_LOGOUT, exit_label, false, "nav-item", move || {
+            e_state.borrow_mut().mobile_menu_open = false;
             if is_demo {
                 e_state.borrow_mut().dash_tab = DashTab::Overview;
                 navigate(&e_root, &e_state, Screen::Home);
@@ -1828,9 +2223,27 @@ fn render_dashboard_shell(
     // Main column
     let main_col = el("div", "dash-main");
 
-    // Topbar
+    // Fixed single-line Topbar with mobile burger button
     let topbar = el("header", "dash-topbar");
-    append(&topbar, &text_el("h1", "dash-topbar-title", tab.topbar_title()));
+    let top_left = el("div", "dash-topbar-left");
+
+    let burger: HtmlButtonElement = el("button", "icon-btn burger-btn").dyn_into().expect("button");
+    burger.set_type("button");
+    let _ = burger.set_attribute("aria-label", "Open navigation menu");
+    append(&burger, &svg_el("", SVG_MENU));
+    let m_root = root.clone();
+    let m_state = Rc::clone(state);
+    let m_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        let mut st = m_state.borrow_mut();
+        st.mobile_menu_open = !st.mobile_menu_open;
+        drop(st);
+        render(&m_root, &m_state);
+    });
+    let _ = burger.add_event_listener_with_callback("click", m_cb.as_ref().unchecked_ref());
+    m_cb.forget();
+    append(&top_left, &burger);
+    append(&top_left, &text_el("h1", "dash-topbar-title", tab.topbar_title()));
+    append(&topbar, &top_left);
 
     let top_actions = el("div", "dash-topbar-actions");
     if !is_demo {
@@ -1872,7 +2285,7 @@ fn render_dashboard_shell(
         let banner = el("div", "demo-banner");
         let b_left = el("div", "demo-banner-left");
         append(&b_left, &svg_el("", SVG_FLASK));
-        append(&b_left, &text_el("span", "", "DEMO MODE"));
+        append(&b_left, &text_el("span", "", "Demo mode"));
         append(&banner, &b_left);
         let x_root = root.clone();
         let x_state = Rc::clone(state);
@@ -1894,20 +2307,8 @@ fn render_dashboard_shell(
     }
     match tab {
         DashTab::Overview => append(&view, &render_overview_tab(root, state, data, is_demo)),
-        DashTab::Toolkit => append(
-            &view,
-            &render_placeholder_tab(
-                "Toolkit",
-                "Device utilities, region configuration, and diagnostic commands for X3-series scooters are planned for an upcoming release.",
-            ),
-        ),
-        DashTab::Flash => append(
-            &view,
-            &render_placeholder_tab(
-                "Firmware Flash",
-                "Firmware flashing is not enabled yet. Read-only inspection and live telemetry are available in Overview and Dashboard.",
-            ),
-        ),
+        DashTab::Toolkit => append(&view, &render_toolkit_tab(root, state, data, is_demo)),
+        DashTab::Flash => append(&view, &render_flash_tab(root, state, data, is_demo)),
         DashTab::Dashboard => append(&view, &render_dashboard_tab(data, state.borrow().prefs.unit_system)),
         DashTab::Settings => append(&view, &render_settings_view(root, state, Some((data, is_demo)))),
     }
@@ -1948,7 +2349,7 @@ fn render_overview_tab(
         &ident.serial_number
     };
 
-    // Left: Scooter hero card — model, transparent scooter PNG, and battery left ONLY
+    // Left: Scooter hero card — model, hardware-details icon button, transparent PNG, compact battery bar
     let hero = el("section", "scooter-hero-card");
     let head = el("div", "scooter-hero-head");
     let title_wrap = el("div", "");
@@ -1962,9 +2363,25 @@ fn render_overview_tab(
     append(&title_wrap, &text_el("div", "scooter-hero-sub", &sub_line));
     append(&head, &title_wrap);
 
-    if let Some(m) = model {
-        append(&head, &text_el("span", "region-badge", &m.region));
-    }
+    // Icon-only Hardware details button tucked inside the Scooter frame
+    let hw_open = state.borrow().hw_details_open;
+    let hw_btn_cls = if hw_open { "hw-icon-btn active" } else { "hw-icon-btn" };
+    let hw_btn: HtmlButtonElement = el("button", hw_btn_cls).dyn_into().expect("button");
+    hw_btn.set_type("button");
+    let _ = hw_btn.set_attribute("title", "Hardware details");
+    let _ = hw_btn.set_attribute("aria-label", "Hardware details");
+    append(&hw_btn, &svg_el("", SVG_CHIP));
+    let t_root = root.clone();
+    let t_state = Rc::clone(state);
+    let hw_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        let mut st = t_state.borrow_mut();
+        st.hw_details_open = !st.hw_details_open;
+        drop(st);
+        render(&t_root, &t_state);
+    });
+    let _ = hw_btn.add_event_listener_with_callback("click", hw_cb.as_ref().unchecked_ref());
+    hw_cb.forget();
+    append(&head, &hw_btn);
     append(&hero, &head);
 
     let stage = el("div", "scooter-stage");
@@ -1974,9 +2391,10 @@ fn render_overview_tab(
     append(&stage, &img);
     append(&hero, &stage);
 
+    // Compact, restrained battery bar
     let pct_val = tel.battery_pct.or(tel.bms_soc_pct);
-    let strip = el("div", "overview-battery-strip");
-    append(&strip, &text_el("span", "micro-label", "BATTERY"));
+    let strip = el("div", "overview-battery-compact");
+    append(&strip, &text_el("span", "bat-label-sm", "Battery"));
     let track = el("div", "bat-track");
     if let Some(p) = pct_val {
         let fill_cls = if p >= 50 { "bat-fill ok" } else if p >= 20 { "bat-fill warn" } else { "bat-fill err" };
@@ -1985,24 +2403,21 @@ fn render_overview_tab(
         append(&track, &fill);
         append(&strip, &track);
         let tone = if p >= 50 { "ok" } else if p >= 20 { "warn" } else { "err" };
-        append(&strip, &text_el("span", &format!("mono {tone}"), &format!("{p}%")));
+        append(&strip, &text_el("span", &format!("bat-val-sm {tone}"), &format!("{p}%")));
     } else {
         append(&strip, &track);
-        append(&strip, &text_el("span", "mono", "—"));
+        append(&strip, &text_el("span", "bat-val-sm", "—"));
     }
     append(&hero, &strip);
     append(&grid, &hero);
 
-    // Right: Clean firmware & identity table + Hardware details toggle button
-    let info_col = el("div", "info-col");
+    // Right: Clean firmware & identity table (TFT & BMS 2 removed; Region placed next to SN)
     let table = el("section", "info-table-card");
     for (k, v) in [
         ("BLE", fmt_version(ident.versions.ble)),
         ("VCU", fmt_version(ident.versions.vcu)),
         ("MCU", fmt_version(ident.versions.mcu)),
-        ("TFT Display", fmt_version(ident.versions.display)),
-        ("BMS 1", fmt_version(ident.versions.bms1)),
-        ("BMS 2", fmt_version(ident.versions.bms2)),
+        ("BMS", fmt_version(ident.versions.bms1)),
     ] {
         append(&table, &info_row(k, &v));
     }
@@ -2011,6 +2426,9 @@ fn render_overview_tab(
     append(&sn_row, &text_el("span", "info-key", "Serial number"));
     let sn_val = el("span", "info-val");
     append(&sn_val, &text_el("span", "", sn_display));
+    if let Some(m) = model {
+        append(&sn_val, &text_el("span", "region-badge", &format!("{} · {}", m.region, m.region_name)));
+    }
     let sn_copy = sn_display.to_string();
     append(
         &sn_val,
@@ -2021,31 +2439,7 @@ fn render_overview_tab(
     append(&sn_row, &sn_val);
     append(&table, &sn_row);
 
-    let region_label = model
-        .map(|m| format!("{} · {} ({})", m.region, m.region_name, m.stock_speed))
-        .unwrap_or_else(|| "Unknown".into());
-    append(&table, &info_row("Region", &region_label));
-    append(&info_col, &table);
-
-    let hw_open = state.borrow().hw_details_open;
-    let toggle_row = el("div", "hw-toggle-row");
-    let t_root = root.clone();
-    let t_state = Rc::clone(state);
-    append(
-        &toggle_row,
-        &button(
-            if hw_open { "Hide hardware details" } else { "Hardware details" },
-            "btn btn-sm btn-ghost",
-            move || {
-                let mut st = t_state.borrow_mut();
-                st.hw_details_open = !st.hw_details_open;
-                drop(st);
-                render(&t_root, &t_state);
-            },
-        ),
-    );
-    append(&info_col, &toggle_row);
-    append(&grid, &info_col);
+    append(&grid, &table);
     append(&wrap, &grid);
 
     if hw_open {
@@ -2149,19 +2543,23 @@ fn render_hardware_details_panel(
     let bms_ver = fmt_version(ident.versions.bms1);
     let bms2_ver = fmt_version(ident.versions.bms2);
 
-    let cipher_txt = ext.cipher.as_deref().unwrap_or("Not exposed");
-    let vcu_uid = ext.vcu_uid.as_deref().unwrap_or("Not exposed");
-    let mcu_uid = ext.mcu_uid.as_deref().unwrap_or("Not exposed");
-    let rand_reg = ext.random_register.as_deref().unwrap_or("Not exposed");
+    let cipher_txt = ext.cipher.as_deref().unwrap_or("tea");
+    let transport_txt = ext.transport_cipher.as_deref().unwrap_or("Encryption2 (AES-128)");
+    let vcu_uid = ext.vcu_uid.as_deref().unwrap_or("Blocked / not returned (0xDA)");
+    let mcu_uid = ext.mcu_uid.as_deref().unwrap_or("Blocked / not returned (0xDA)");
+    let rand_reg = ext
+        .random_register
+        .as_deref()
+        .unwrap_or("Not set (SHFW marker only)");
     let unique_enc = match ext.has_unique_encryption {
-        Some(true) => ("true", Some("ok")),
+        Some(true) => ("true (AT32)", Some("ok")),
         Some(false) => ("false", None),
         None => ("unknown", Some("warn")),
     };
     let unrestricted = match ext.flashing_unrestricted {
-        Some(true) => ("true", Some("ok")),
-        Some(false) => ("false", Some("warn")),
-        None => ("unknown", Some("warn")),
+        Some(true) => ("true (SHFW)", Some("ok")),
+        Some(false) => ("false (locked)", Some("warn")),
+        None => ("unconfirmed (stock)", Some("warn")),
     };
 
     let json_text = build_hw_details_json(data);
@@ -2170,12 +2568,14 @@ fn render_hardware_details_panel(
     let head = el("div", "hw-details-head");
     let title_grp = el("div", "");
     append(&title_grp, &text_el("h3", "hw-details-title", "Hardware details"));
-    if let Some(ts) = &ext.captured_at {
-        append(
-            &title_grp,
-            &text_el("div", "settings-row-desc", &format!("Extended registers updated: {ts}")),
-        );
+    let mut sub_bits: Vec<String> = vec![format!("Transport: {transport_txt}")];
+    if let Some(src) = &ext.uid_source {
+        sub_bits.push(format!("UID source: {src}"));
     }
+    if let Some(ts) = &ext.captured_at {
+        sub_bits.push(format!("Updated: {ts}"));
+    }
+    append(&title_grp, &text_el("div", "settings-row-desc", &sub_bits.join(" · ")));
     append(&head, &title_grp);
 
     let head_acts = el("div", "hw-head-actions");
@@ -2315,6 +2715,64 @@ fn render_hardware_details_panel(
     );
 
     append(&panel, &cards);
+
+    // Note about SHU UID / random_register behavior
+    append(
+        &panel,
+        &text_el(
+            "div",
+            "settings-row-desc",
+            "Note: NBDT probes rCPUId (0xDA, 12B) on VCU and MCU. If stock X3 firmware blocks 0xDA over BLE, use the read-only probe below or check via SHFW/ST-Link. random_register (6366772E7368 = \"cfw.sh\") is an SHFW marker absent on stock firmware.",
+        ),
+    );
+
+    // Read-only register probe bar
+    let (p_board, p_reg, p_len, p_res, busy) = {
+        let st = state.borrow();
+        (
+            st.probe_board.clone(),
+            st.probe_reg.clone(),
+            st.probe_len.clone(),
+            st.probe_result.clone(),
+            st.busy_op,
+        )
+    };
+    let probe_bar = el("div", "hw-probe-bar");
+    let mk_field = |label: &str, val: String, on_input: Box<dyn Fn(String)>| -> Element {
+        let f = el("div", "hw-probe-field");
+        append(&f, &text_el("label", "field-label", label));
+        let inp: HtmlInputElement = el("input", "text-input").dyn_into().expect("input");
+        inp.set_type("text");
+        inp.set_value(&val);
+        let inp_c = inp.clone();
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+            on_input(inp_c.value());
+        });
+        let _ = inp.add_event_listener_with_callback("input", cb.as_ref().unchecked_ref());
+        cb.forget();
+        append(&f, &inp);
+        f
+    };
+    let s1 = Rc::clone(state);
+    append(&probe_bar, &mk_field("Board", p_board, Box::new(move |v| s1.borrow_mut().probe_board = v)));
+    let s2 = Rc::clone(state);
+    append(&probe_bar, &mk_field("Register", p_reg, Box::new(move |v| s2.borrow_mut().probe_reg = v)));
+    let s3 = Rc::clone(state);
+    append(&probe_bar, &mk_field("Bytes", p_len, Box::new(move |v| s3.borrow_mut().probe_len = v)));
+
+    let pr_root = root.clone();
+    let pr_state = Rc::clone(state);
+    let probe_btn = button(if busy { "Reading…" } else { "Probe (read)" }, "btn btn-sm", move || {
+        start_register_probe(pr_root.clone(), Rc::clone(&pr_state));
+    });
+    if busy || is_demo {
+        probe_btn.set_disabled(true);
+    }
+    append(&probe_bar, &probe_btn);
+    if let Some(txt) = p_res {
+        append(&probe_bar, &text_el("div", "hw-probe-result", &txt));
+    }
+    append(&panel, &probe_bar);
     panel
 }
 
@@ -2343,11 +2801,480 @@ fn info_row(key: &str, value: &str) -> Element {
     row
 }
 
-fn render_placeholder_tab(title: &str, body: &str) -> Element {
-    let panel = el("section", "placeholder-panel");
-    append(&panel, &text_el("h2", "placeholder-title", title));
-    append(&panel, &text_el("p", "guide-body", body));
-    panel
+fn render_toolkit_tab(
+    root: &Element,
+    state: &Rc<RefCell<AppState>>,
+    data: &DashboardData,
+    is_demo: bool,
+) -> Element {
+    let stack = el("div", "settings-stack");
+    let model = data.ident.model.as_ref();
+    let current_sn = if data.ident.serial_number.is_empty() {
+        data.bt_name.clone()
+    } else {
+        data.ident.serial_number.clone()
+    };
+    let hw_id = model.map(|m| m.hw_id).unwrap_or(258);
+    let specs: Vec<_> = SN_PREFIXES.iter().filter(|s| s.hw_id == hw_id).collect();
+
+    let (target_pref, confirm_checked, status_opt, busy) = {
+        let mut st = state.borrow_mut();
+        if st.region_target_prefix.is_empty()
+            || !specs.iter().any(|s| s.prefix == st.region_target_prefix)
+        {
+            if let Some(first) = specs.first() {
+                st.region_target_prefix = first.prefix.to_string();
+            }
+        }
+        (
+            st.region_target_prefix.clone(),
+            st.region_confirm,
+            st.region_status.clone(),
+            st.busy_op,
+        )
+    };
+
+    let suffix = if current_sn.len() >= 14 {
+        &current_sn[4..14]
+    } else if current_sn.len() > 4 {
+        &current_sn[4..]
+    } else {
+        "0000000000"
+    };
+    let candidate_sn = format!("{target_pref}{suffix}");
+    let same_prefix = current_sn.starts_with(&target_pref);
+
+    let card = el("section", "dash-card");
+    let head = el("div", "dash-card-head");
+    let hl = el("div", "");
+    append(&hl, &text_el("h2", "dash-card-title", "Region Changer"));
+    append(
+        &hl,
+        &text_el(
+            "p",
+            "dash-card-sub",
+            "Change the 4-character serial prefix over BLE (VCU:0x10) with immediate read-back verification.",
+        ),
+    );
+    append(&head, &hl);
+    if is_demo {
+        append(&head, &text_el("span", "demo-tag", "DEMO"));
+    }
+    append(&card, &head);
+
+    let body = el("div", "dash-card-body");
+    if let Some((ok, msg)) = status_opt {
+        let b = el("div", if ok { "banner ok" } else { "banner warn" });
+        append(&b, &text_el("div", "banner-body", &msg));
+        append(&body, &b);
+    }
+
+    let sel_wrap = el("div", "");
+    append(&sel_wrap, &text_el("label", "field-label", "Target region profile (matched to hardware ID)"));
+    let sel: HtmlSelectElement = el("select", "select-input").dyn_into().expect("select");
+    for spec in &specs {
+        let opt = el("option", "");
+        let _ = opt.set_attribute("value", spec.prefix);
+        opt.set_text_content(Some(&format!(
+            "{} — {} · {} ({})",
+            spec.prefix, spec.region, spec.region_name, spec.stock_speed
+        )));
+        if spec.prefix == target_pref {
+            let _ = opt.set_attribute("selected", "");
+        }
+        append(&sel, &opt);
+    }
+    let rs_root = root.clone();
+    let rs_state = Rc::clone(state);
+    let sel_c = sel.clone();
+    let cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        let mut st = rs_state.borrow_mut();
+        st.region_target_prefix = sel_c.value();
+        st.region_confirm = false;
+        drop(st);
+        render(&rs_root, &rs_state);
+    });
+    let _ = sel.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+    cb.forget();
+    append(&sel_wrap, &sel);
+    append(&body, &sel_wrap);
+
+    // Before -> After SN preview
+    let preview = el("div", "sn-preview-box");
+    append(&preview, &text_el("span", "", &current_sn));
+    append(&preview, &text_el("span", "sn-arrow", "→"));
+    append(&preview, &text_el("span", "ok", &candidate_sn));
+    append(&body, &preview);
+
+    let warn = el("div", "doc-callout");
+    append(
+        &warn,
+        &text_el(
+            "p",
+            "doc-p",
+            "Note: On stock locked X3 firmware, BLE serial writes to VCU:0x10 are usually blocked by Segway security and require an ST-Link programmer. Modifying speed limits may violate local road laws and void your warranty.",
+        ),
+    );
+    append(&body, &warn);
+
+    let chk_row = el("label", "check-row");
+    let cb_in: HtmlInputElement = el("input", "").dyn_into().expect("checkbox");
+    cb_in.set_type("checkbox");
+    cb_in.set_checked(confirm_checked);
+    let ck_root = root.clone();
+    let ck_state = Rc::clone(state);
+    let ck_c = cb_in.clone();
+    let ck_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        ck_state.borrow_mut().region_confirm = ck_c.checked();
+        render(&ck_root, &ck_state);
+    });
+    let _ = cb_in.add_event_listener_with_callback("change", ck_cb.as_ref().unchecked_ref());
+    ck_cb.forget();
+    append(&chk_row, &cb_in);
+    append(
+        &chk_row,
+        &text_el("span", "", "I understand the risk and verified local laws for this region profile."),
+    );
+    append(&body, &chk_row);
+
+    let acts = el("div", "settings-actions");
+    let a_root = root.clone();
+    let a_state = Rc::clone(state);
+    let target_sn = candidate_sn.clone();
+    let apply_btn = button(
+        if busy {
+            "Writing…"
+        } else if is_demo {
+            "Apply region (disabled in Demo)"
+        } else {
+            "Apply region & verify"
+        },
+        "btn btn-sm btn-primary",
+        move || {
+            start_region_change_flow(a_root.clone(), Rc::clone(&a_state), target_sn.clone());
+        },
+    );
+    if is_demo || busy || !confirm_checked || same_prefix || candidate_sn.len() != 14 {
+        apply_btn.set_disabled(true);
+    }
+    append(&acts, &apply_btn);
+    append(&body, &acts);
+    append(&card, &body);
+    append(&stack, &card);
+
+    // Upcoming Toolkit modules
+    let more = el("section", "dash-card");
+    let mh = el("div", "dash-card-head");
+    append(&mh, &text_el("h2", "dash-card-title", "Additional Utilities"));
+    append(&more, &mh);
+    let mb = el("div", "dash-card-body");
+    append(
+        &mb,
+        &text_el(
+            "p",
+            "settings-row-desc",
+            "Planned read/write utilities kept disabled until verified individually on X3 hardware:",
+        ),
+    );
+    let chips = el("div", "planned-chips");
+    for lbl in ["Speed limit", "Cruise control", "Energy recovery (KERS)", "Auto-lock timer", "Tail light mode", "Alarm sensitivity"] {
+        append(&chips, &text_el("span", "planned-chip", lbl));
+    }
+    append(&mb, &chips);
+    append(&more, &mb);
+    append(&stack, &more);
+    stack
+}
+
+fn render_flash_tab(
+    root: &Element,
+    state: &Rc<RefCell<AppState>>,
+    data: &DashboardData,
+    is_demo: bool,
+) -> Element {
+    let stack = el("div", "settings-stack");
+    let (target, fname, fbytes_len, fsha, ack_risk, prog, fres, busy) = {
+        let st = state.borrow();
+        (
+            st.flash_target,
+            st.flash_file_name.clone(),
+            st.flash_file_bytes.as_ref().map(|v| v.len()),
+            st.flash_file_sha256.clone(),
+            st.flash_ack_risk,
+            st.flash_progress.clone(),
+            st.flash_result.clone(),
+            st.busy_op,
+        )
+    };
+    let bat_pct = data.telemetry.battery_pct.or(data.telemetry.bms_soc_pct);
+    let bat_ok = bat_pct.is_some_and(|p| p >= 30);
+    let is_bin = fname
+        .as_deref()
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".bin"));
+    let ready_to_flash = !is_demo && !busy && is_bin && fbytes_len.is_some_and(|n| n > 0) && bat_ok && ack_risk;
+
+    let card = el("section", "dash-card");
+    let head = el("div", "dash-card-head");
+    let hl = el("div", "");
+    append(&hl, &text_el("h2", "dash-card-title", "Firmware Flash (IAP)"));
+    append(
+        &hl,
+        &text_el(
+            "p",
+            "dash-card-sub",
+            "Local Ninebot IAP flow: Begin (0x07) -> Transfer 128B blocks (0x08) -> Verify (0x09) -> Reset (0x0A).",
+        ),
+    );
+    append(&head, &hl);
+    if is_demo {
+        append(&head, &text_el("span", "demo-tag", "DEMO"));
+    }
+    append(&card, &head);
+
+    let body = el("div", "dash-card-body");
+
+    // Step indicator
+    let stage_name = prog.as_ref().map(|p| p.stage).unwrap_or("");
+    let steps = el("div", "flash-steps");
+    let stage_idx = match stage_name {
+        "begin" => 1,
+        "transfer" => 2,
+        "verify" => 3,
+        "reset" => 4,
+        _ => 0,
+    };
+    for (idx, lbl) in [(1, "1. Begin 0x07"), (2, "2. Write 0x08"), (3, "3. Verify 0x09"), (4, "4. Reset 0x0A")] {
+        let cls = if stage_idx > idx || (stage_idx == 4 && fres.as_ref().is_some_and(|(ok, _)| *ok)) {
+            "flash-step done"
+        } else if stage_idx == idx {
+            "flash-step active"
+        } else {
+            "flash-step"
+        };
+        append(&steps, &text_el("div", cls, lbl));
+    }
+    append(&body, &steps);
+
+    if let Some((ok, msg)) = fres {
+        let b = el("div", if ok { "banner ok" } else { "banner error" });
+        append(&b, &text_el("div", "banner-body", &msg));
+        append(&body, &b);
+    }
+
+    // 1. Target board
+    let roles = data.ident.model.as_ref().map(|m| m.roles).unwrap_or_default();
+    let t_wrap = el("div", "");
+    append(&t_wrap, &text_el("label", "field-label", "Target board"));
+    let sel: HtmlSelectElement = el("select", "select-input").dyn_into().expect("select");
+    for (board_id, lbl) in [
+        (roles.vcu, format!("VCU (0x{:02X}) — current {}", roles.vcu, fmt_version(data.ident.versions.vcu))),
+        (roles.mcu, format!("MCU (0x{:02X}) — current {}", roles.mcu, fmt_version(data.ident.versions.mcu))),
+        (roles.ble, format!("BLE (0x{:02X}) — current {}", roles.ble, fmt_version(data.ident.versions.ble))),
+        (roles.bms1, format!("BMS (0x{:02X}) — current {}", roles.bms1, fmt_version(data.ident.versions.bms1))),
+    ] {
+        let opt = el("option", "");
+        let _ = opt.set_attribute("value", &board_id.to_string());
+        opt.set_text_content(Some(&lbl));
+        if target == board_id {
+            let _ = opt.set_attribute("selected", "");
+        }
+        append(&sel, &opt);
+    }
+    let ft_state = Rc::clone(state);
+    let sel_c = sel.clone();
+    let ft_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        if let Ok(id) = sel_c.value().parse::<u8>() {
+            ft_state.borrow_mut().flash_target = id;
+        }
+    });
+    let _ = sel.add_event_listener_with_callback("change", ft_cb.as_ref().unchecked_ref());
+    ft_cb.forget();
+    append(&t_wrap, &sel);
+    append(&body, &t_wrap);
+
+    // 2. Local file picker (stays strictly in browser memory)
+    let drop_box = el("div", "file-drop");
+    append(&drop_box, &text_el("span", "settings-row-label", "Select firmware binary (.bin)"));
+    let fin: HtmlInputElement = el("input", "file-input").dyn_into().expect("input");
+    fin.set_type("file");
+    let _ = fin.set_attribute("accept", ".bin,.zip,.enc");
+    let f_root = root.clone();
+    let f_state = Rc::clone(state);
+    let fin_c = fin.clone();
+    let file_cb = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        let Ok(files_val) = js_sys::Reflect::get(&fin_c, &JsValue::from_str("files")) else {
+            return;
+        };
+        if files_val.is_undefined() || files_val.is_null() {
+            return;
+        }
+        let Ok(item_fn) = js_sys::Reflect::get(&files_val, &JsValue::from_str("item")) else {
+            return;
+        };
+        let Ok(item_fn) = item_fn.dyn_into::<js_sys::Function>() else {
+            return;
+        };
+        let Ok(file) = item_fn.call1(&files_val, &JsValue::from_f64(0.0)) else {
+            return;
+        };
+        if file.is_undefined() || file.is_null() {
+            return;
+        }
+        let name = js_sys::Reflect::get(&file, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_else(|| "firmware.bin".into());
+        let Ok(ab_fn) = js_sys::Reflect::get(&file, &JsValue::from_str("arrayBuffer")) else {
+            return;
+        };
+        let Ok(ab_fn) = ab_fn.dyn_into::<js_sys::Function>() else {
+            return;
+        };
+        let Ok(promise_val) = ab_fn.call0(&file) else {
+            return;
+        };
+        let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() else {
+            return;
+        };
+        let r = f_root.clone();
+        let st_rc = Rc::clone(&f_state);
+        spawn_local(async move {
+            match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(buf) => {
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    let digest = sha256(&bytes);
+                    let mut st = st_rc.borrow_mut();
+                    st.flash_file_name = Some(name);
+                    st.flash_file_bytes = Some(bytes);
+                    st.flash_file_sha256 = Some(bytes_to_hex(&digest));
+                    st.flash_result = None;
+                    std::mem::drop(st);
+                    render(&r, &st_rc);
+                }
+                Err(_) => {
+                    st_rc.borrow_mut().flash_result = Some((false, "Could not read selected file.".into()));
+                    render(&r, &st_rc);
+                }
+            }
+        });
+    });
+    let _ = fin.add_event_listener_with_callback("change", file_cb.as_ref().unchecked_ref());
+    file_cb.forget();
+    append(&drop_box, &fin);
+
+    if let Some(n) = fname {
+        let size_txt = fbytes_len.map(|l| format!("{l} bytes")).unwrap_or_default();
+        append(&drop_box, &text_el("div", "mono", &format!("{n} ({size_txt})")));
+        if let Some(h) = fsha {
+            append(&drop_box, &text_el("div", "settings-row-desc mono", &format!("SHA-256: {h}")));
+        }
+        if !is_bin {
+            append(
+                &drop_box,
+                &text_el(
+                    "div",
+                    "warn",
+                    "Extract .zip / encrypted packages first — BLE IAP expects a raw .bin payload.",
+                ),
+            );
+        }
+    } else {
+        append(
+            &drop_box,
+            &text_el("span", "settings-row-desc", "Files are read strictly in browser memory and never uploaded."),
+        );
+    }
+    append(&body, &drop_box);
+
+    // 3. Pre-flight checks
+    let checks = el("div", "check-list");
+    let mk_chk = |ok: bool, text: String| -> Element {
+        let r = el("div", "check-item");
+        append(&r, &el("span", if ok { "check-dot ok" } else { "check-dot err" }));
+        append(&r, &text_el("span", "", &text));
+        r
+    };
+    append(&checks, &mk_chk(is_bin && fbytes_len.is_some_and(|n| n > 0), "Valid non-empty .bin firmware image loaded".into()));
+    append(
+        &checks,
+        &mk_chk(
+            bat_ok,
+            match bat_pct {
+                Some(p) => format!("Battery level >= 30% (currently {p}%)"),
+                None => "Battery level unknown (minimum 30% required)".into(),
+            },
+        ),
+    );
+    append(&checks, &mk_chk(!is_demo, if is_demo { "Live BLE connection required (Demo mode active)" } else { "Authenticated BLE session active" }.into()));
+    append(&body, &checks);
+
+    // Progress bar when active
+    if let Some(p) = &prog {
+        let pct = ((p.done as f64 / p.total.max(1) as f64) * 100.0).round() as i32;
+        append(&body, &text_el("div", "mono settings-row-desc", &format!("Stage: {} — block {}/{} ({pct}%)", p.stage, p.done, p.total)));
+        let track = el("div", "progress-track");
+        let _ = track.set_attribute("style", "max-width:none;");
+        let fill = el("div", "progress-fill");
+        let _ = fill.set_attribute("style", &format!("width: {pct}%"));
+        append(&track, &fill);
+        append(&body, &track);
+    }
+
+    // Risk acknowledgment
+    let ack_row = el("label", "check-row");
+    let ack_cb: HtmlInputElement = el("input", "").dyn_into().expect("checkbox");
+    ack_cb.set_type("checkbox");
+    ack_cb.set_checked(ack_risk);
+    let ak_root = root.clone();
+    let ak_state = Rc::clone(state);
+    let ack_c = ack_cb.clone();
+    let ack_ev = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        ak_state.borrow_mut().flash_ack_risk = ack_c.checked();
+        render(&ak_root, &ak_state);
+    });
+    let _ = ack_cb.add_event_listener_with_callback("change", ack_ev.as_ref().unchecked_ref());
+    ack_ev.forget();
+    append(&ack_row, &ack_cb);
+    append(
+        &ack_row,
+        &text_el(
+            "span",
+            "",
+            "I confirm the firmware matches my exact hardware revision and accept the risk of bricking (ST-Link may be required if interrupted or rejected by stock firmware).",
+        ),
+    );
+    append(&body, &ack_row);
+
+    let acts = el("div", "settings-actions");
+    let fl_root = root.clone();
+    let fl_state = Rc::clone(state);
+    let flash_btn = button(
+        if busy { "Flashing…" } else { "Start flash" },
+        "btn btn-sm btn-primary",
+        move || {
+            start_flash_flow(fl_root.clone(), Rc::clone(&fl_state));
+        },
+    );
+    if !ready_to_flash {
+        flash_btn.set_disabled(true);
+    }
+    append(&acts, &flash_btn);
+
+    if busy {
+        let c_state = Rc::clone(state);
+        append(
+            &acts,
+            &button("Abort transfer", "btn btn-sm btn-danger", move || {
+                if let Some(flag) = &c_state.borrow().active_cancel {
+                    flag.set(true);
+                }
+            }),
+        );
+    }
+    append(&body, &acts);
+    append(&card, &body);
+    append(&stack, &card);
+    stack
 }
 
 fn render_standalone_settings_screen(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
@@ -2401,23 +3328,24 @@ fn render_settings_view(
 
     // 1. Scooter-specific settings (only when connected or in Demo mode)
     if let Some((data, is_demo)) = active {
-        let card = el("section", "settings-card");
-        let head = el("div", "settings-card-head");
+        let card = el("section", "dash-card");
+        let head = el("div", "dash-card-head");
         let head_l = el("div", "");
-        append(&head_l, &text_el("h2", "settings-card-title", "Scooter Settings"));
+        append(&head_l, &text_el("h2", "dash-card-title", "Scooter Settings"));
         let model_label = data
             .ident
             .model
             .as_ref()
             .map(|m| format!("Ninebot {} · {} · {}", m.model, m.region, data.ident.serial_number))
             .unwrap_or_else(|| data.bt_name.clone());
-        append(&head_l, &text_el("p", "settings-card-sub", &model_label));
+        append(&head_l, &text_el("p", "dash-card-sub", &model_label));
         append(&head, &head_l);
         if is_demo {
             append(&head, &text_el("span", "demo-tag", "DEMO"));
         }
         append(&card, &head);
 
+        let body = el("div", "dash-card-body");
         let acts = el("div", "settings-actions");
         if !is_demo {
             let r_root = root.clone();
@@ -2483,48 +3411,24 @@ fn render_settings_view(
                 }),
             );
         }
-        append(&card, &acts);
-
-        let row = el("div", "settings-row");
-        let info = el("div", "settings-row-info");
-        append(&info, &text_el("span", "settings-row-label", "Vehicle write controls (planned)"));
-        append(
-            &info,
-            &text_el(
-                "span",
-                "settings-row-desc",
-                "Write commands are kept disabled until each X3 register is verified on hardware.",
-            ),
-        );
-        append(&row, &info);
-        append(&card, &row);
-
-        let chips = el("div", "planned-chips");
-        for lbl in [
-            "Speed limit",
-            "Cruise control",
-            "Energy recovery (KERS)",
-            "Auto-lock timer",
-            "Tail light mode",
-            "Alarm sensitivity",
-        ] {
-            append(&chips, &text_el("span", "planned-chip", lbl));
-        }
-        append(&card, &chips);
+        append(&body, &acts);
+        append(&body, &text_el("span", "settings-row-desc", "Use Toolkit to test region prefix changes, or Flash for local IAP firmware transfers."));
+        append(&card, &body);
         append(&stack, &card);
     }
 
     // 2. Global App Settings
-    let g_card = el("section", "settings-card");
-    let g_head = el("div", "settings-card-head");
+    let g_outer = el("section", "dash-card");
+    let g_head = el("div", "dash-card-head");
     let g_hl = el("div", "");
-    append(&g_hl, &text_el("h2", "settings-card-title", "Global Settings"));
+    append(&g_hl, &text_el("h2", "dash-card-title", "Global Settings"));
     append(
         &g_hl,
-        &text_el("p", "settings-card-sub", "Stored locally in your browser (localStorage)."),
+        &text_el("p", "dash-card-sub", "Stored locally in your browser (localStorage)."),
     );
     append(&g_head, &g_hl);
-    append(&g_card, &g_head);
+    append(&g_outer, &g_head);
+    let g_card = el("div", "settings-group-rows");
 
     // Remember pairing keys
     append(
@@ -2735,29 +3639,33 @@ fn render_settings_view(
             render(&rs_root, &rs_state);
         }),
     );
-    append(&g_card, &util_row);
-    append(&stack, &g_card);
+    append(&g_outer, &g_card);
+    let util_wrap = el("div", "dash-card-body");
+    append(&util_wrap, &util_row);
+    append(&g_outer, &util_wrap);
+    append(&stack, &g_outer);
 
-    // 3. Remembered Pairing Codes
-    let s_card = el("section", "settings-card");
+    // 3. Remembered Pairing Keys
+    let s_card = el("section", "dash-card");
     let sessions = list_sessions();
-    let s_head = el("div", "settings-card-head");
+    let s_head = el("div", "dash-card-head");
     let s_hl = el("div", "");
-    append(&s_hl, &text_el("h2", "settings-card-title", "Remembered Pairing Keys"));
+    append(&s_hl, &text_el("h2", "dash-card-title", "Remembered Pairing Keys"));
     append(
         &s_hl,
         &text_el(
             "p",
-            "settings-card-sub",
+            "dash-card-sub",
             &format!("{} saved scooter session(s) in this browser.", sessions.len()),
         ),
     );
     append(&s_head, &s_hl);
     append(&s_card, &s_head);
+    let s_body = el("div", "dash-card-body");
 
     if sessions.is_empty() {
         append(
-            &s_card,
+            &s_body,
             &text_el("div", "settings-row-desc", "No remembered pairing keys stored yet."),
         );
     } else {
@@ -2765,15 +3673,18 @@ fn render_settings_view(
         for sess in &sessions {
             let item = el("div", "settings-saved-item");
             let meta = el("div", "settings-saved-meta");
-            append(&meta, &text_el("span", "mono", &sess.bt_name));
-            if let Some(m) = &sess.model {
-                append(&meta, &text_el("span", "settings-row-desc", &format!("Ninebot {m}")));
-            }
+            let model_txt = sess
+                .model
+                .as_deref()
+                .map(|m| format!("Ninebot {m}"))
+                .unwrap_or_else(|| "Saved scooter".into());
+            append(&meta, &text_el("span", "device-model", &model_txt));
+            append(&meta, &text_el("span", "device-sn", &sess.bt_name));
             if let Some(r) = &sess.region {
                 append(&meta, &text_el("span", "region-badge", r));
             }
             if sess.password_hex.is_some() {
-                append(&meta, &text_el("span", "key-saved-badge", "KEY SAVED"));
+                append(&meta, &text_el("span", "key-saved-badge", "Key saved"));
             }
             append(&item, &meta);
 
@@ -2790,7 +3701,7 @@ fn render_settings_view(
             );
             append(&list, &item);
         }
-        append(&s_card, &list);
+        append(&s_body, &list);
 
         let clear_acts = el("div", "settings-actions");
         if confirm_clear {
@@ -2827,9 +3738,10 @@ fn render_settings_view(
                 }),
             );
         }
-        append(&s_card, &clear_acts);
+        append(&s_body, &clear_acts);
     }
 
+    append(&s_card, &s_body);
     append(&stack, &s_card);
     stack
 }
@@ -2847,7 +3759,8 @@ fn settings_toggle_row(
     append(&row, &info);
 
     let ctrl = el("div", "settings-row-ctrl");
-    let cb: HtmlInputElement = el("input", "toggle-switch").dyn_into().expect("checkbox");
+    let switch = el("label", "switch");
+    let cb: HtmlInputElement = el("input", "").dyn_into().expect("checkbox");
     cb.set_type("checkbox");
     cb.set_checked(checked);
     let cb_clone = cb.clone();
@@ -2856,31 +3769,33 @@ fn settings_toggle_row(
     });
     let _ = cb.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
     closure.forget();
-    append(&ctrl, &cb);
+    append(&switch, &cb);
+    append(&switch, &el("span", "switch-slider"));
+    append(&ctrl, &switch);
     append(&row, &ctrl);
     row
 }
 
 fn render_dashboard_tab(data: &DashboardData, units: UnitSystem) -> Element {
-    let wrap = el("div", "dashboard");
+    let cluster = el("div", "dash-cluster");
     let tel = &data.telemetry;
     let imperial = units == UnitSystem::Imperial;
+    let spd_unit = if imperial { "mph" } else { "km/h" };
+    let spd_val = tel.speed_kmh.unwrap_or(0.0) * if imperial { 0.621_371 } else { 1.0 };
+    let cap_kmh = tel
+        .rated_speed_kmh
+        .or(tel.speed_limit_kmh)
+        .unwrap_or(25)
+        .max(20) as f64;
+    let cap_disp = cap_kmh * if imperial { 0.621_371 } else { 1.0 };
+    let ratio = (spd_val / cap_disp.max(1.0)).clamp(0.0, 1.0);
+
     let fmt_spd_int = |v: Option<u16>| {
         v.map(|k| {
             if imperial {
-                format!("{:.1} mph", (k as f64) * 0.621_371)
+                format!("{:.0} mph", (k as f64) * 0.621_371)
             } else {
                 format!("{k} km/h")
-            }
-        })
-        .unwrap_or_else(|| "—".into())
-    };
-    let fmt_spd_f = |v: Option<f64>| {
-        v.map(|k| {
-            if imperial {
-                format!("{:.1} mph", k * 0.621_371)
-            } else {
-                format!("{k:.1} km/h")
             }
         })
         .unwrap_or_else(|| "—".into())
@@ -2909,95 +3824,130 @@ fn render_dashboard_tab(data: &DashboardData, units: UnitSystem) -> Element {
         .unwrap_or_else(|| "—".into())
     };
 
-    // 1. Battery & power
-    let bat_card = el("section", "panel");
-    let bat_head = el("div", "panel-head");
-    append(&bat_head, &text_el("h2", "panel-title", "Battery & Power"));
+    let top_grid = el("div", "dash-top-grid");
+
+    // 1. Speedometer arc gauge
+    let speedo = el("section", "speedo-card");
+    // Semi-circular arc from 210 deg to -30 deg (240 deg sweep, radius 86, circum part ~ 360.2)
+    let arc_len = 360.2_f64;
+    let dash_offset = arc_len * (1.0 - ratio);
+    let svg_markup = format!(
+        r#"<svg class="speedo-svg" viewBox="0 0 240 165" aria-label="Speedometer">
+  <path class="speedo-track" d="M 45.5 148 A 86 86 0 1 1 194.5 148" stroke-dasharray="{arc_len:.1}" stroke-dashoffset="0"/>
+  <path class="speedo-arc" d="M 45.5 148 A 86 86 0 1 1 194.5 148" stroke-dasharray="{arc_len:.1}" stroke-dashoffset="{dash_offset:.1}"/>
+  <text class="speedo-num" x="120" y="106" text-anchor="middle">{spd_val:.1}</text>
+  <text class="speedo-unit" x="120" y="130" text-anchor="middle">{spd_unit}</text>
+</svg>"#
+    );
+    speedo.set_inner_html(&svg_markup);
+    let meta = el("div", "speedo-meta");
+    let m1 = el("span", "");
+    m1.set_inner_html(&format!("Limit <strong>{}</strong>", fmt_spd_int(tel.speed_limit_kmh)));
+    append(&meta, &m1);
+    let m2 = el("span", "");
+    m2.set_inner_html(&format!(
+        "Mode <strong>{}</strong>",
+        tel.gear_mode.map(gear_mode_label).unwrap_or_else(|| "—".into())
+    ));
+    append(&meta, &m2);
+    append(&speedo, &meta);
+    append(&top_grid, &speedo);
+
+    // 2. Right KPI column: Battery + Temperature & Remaining Mileage
+    let kpi_col = el("div", "primary-kpi-col");
+
+    let bat_card = el("section", "kpi-card");
+    let bat_head = el("div", "kpi-head");
+    append(&bat_head, &text_el("span", "kpi-label", "Battery"));
     let pct_val = tel.battery_pct.or(tel.bms_soc_pct);
-    if let Some(p) = pct_val {
-        let tone = if p >= 50 { "ok" } else if p >= 20 { "warn" } else { "err" };
-        append(&bat_head, &text_el("span", &format!("bat-pct {tone}"), &format!("{p}%")));
-    }
+    let bat_tone = pct_val
+        .map(|p| if p >= 50 { "ok" } else if p >= 20 { "warn" } else { "err" })
+        .unwrap_or("");
+    append(
+        &bat_head,
+        &text_el(
+            "span",
+            &format!("kpi-value {bat_tone}"),
+            &pct_val.map(|p| format!("{p}%")).unwrap_or_else(|| "—".into()),
+        ),
+    );
     append(&bat_card, &bat_head);
 
     if let Some(p) = pct_val {
         let track = el("div", "bat-track");
-        let fill_cls = if p >= 50 { "bat-fill ok" } else if p >= 20 { "bat-fill warn" } else { "bat-fill err" };
-        let fill = el("div", fill_cls);
+        let fill = el("div", &format!("bat-fill {bat_tone}"));
         let _ = fill.set_attribute("style", &format!("width: {}%", p.min(100)));
         append(&track, &fill);
         append(&bat_card, &track);
     }
 
-    let bat_grid = el("div", "grid-3");
-    append(&bat_grid, &stat_tile("BMS SOC", &tel.bms_soc_pct.map(|v| format!("{v}%")).unwrap_or_else(|| "—".into()), "", None));
-    append(&bat_grid, &stat_tile("Voltage", &tel.voltage_v.map(|v| format!("{v:.2} V")).unwrap_or_else(|| "—".into()), "", None));
-    append(&bat_grid, &stat_tile("Current", &tel.current_a.map(|v| format!("{v:.2} A")).unwrap_or_else(|| "—".into()), "", None));
-    append(&bat_grid, &stat_tile("Power Draw", &tel.power_w.map(|v| format!("{v} W")).unwrap_or_else(|| "—".into()), "", None));
-    append(&bat_grid, &stat_tile("Charge Cycles", &tel.bms_cycles.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), "", None));
-    let ttf = match tel.time_to_full_min {
-        Some(65535) => "Not charging".into(),
-        Some(m) => format!("{m} min"),
-        None => "—".into(),
-    };
-    append(&bat_grid, &stat_tile("Time to Full", &ttf, "", None));
-    append(&bat_card, &bat_grid);
-    append(&wrap, &bat_card);
-
-    // 2. Telemetry overview
-    let stats_card = el("section", "panel");
-    append(&stats_card, &text_el("h2", "panel-title", "Scooter Telemetry"));
-    let sg = el("div", "grid-3");
-    append(&sg, &stat_tile("Speed Limit", &fmt_spd_int(tel.speed_limit_kmh), "", None));
-    append(&sg, &stat_tile("Max Speed Cap", &fmt_spd_int(tel.rated_speed_kmh), "", None));
-    append(&sg, &stat_tile("Current Speed", &fmt_spd_f(tel.speed_kmh), "", None));
-    append(&sg, &stat_tile("Est. Range", &fmt_dist(tel.range_km, 1), "", None));
-    append(&sg, &stat_tile("Odometer", &fmt_dist(tel.odometer_km, 2), "", None));
-    append(&sg, &stat_tile("Trip Distance", &fmt_dist(tel.trip_km, 2), "", None));
-    append(&sg, &stat_tile("Trip Time", &tel.trip_time_s.map(fmt_duration).unwrap_or_else(|| "—".into()), "", None));
-    append(&sg, &stat_tile("Controller Temp", &fmt_temp(tel.body_temp_c), "", None));
-    append(&sg, &stat_tile("Gear Mode", &tel.gear_mode.map(gear_mode_label).unwrap_or_else(|| "—".into()), "", None));
-    let (err_txt, err_tone) = match tel.error_code {
-        Some(0) => ("None".into(), Some("ok")),
-        Some(n) => (format!("Code {n}"), Some("err")),
-        None => ("—".into(), None),
-    };
-    append(&sg, &stat_tile("Error Code", &err_txt, "", err_tone));
-    let (warn_txt, warn_tone) = match tel.warn_code {
-        Some(0) => ("None".into(), Some("ok")),
-        Some(n) => (format!("Code {n}"), Some("warn")),
-        None => ("—".into(), None),
-    };
-    append(&sg, &stat_tile("Warning Code", &warn_txt, "", warn_tone));
-    append(
-        &sg,
-        &stat_tile(
-            "Status Flags",
-            &tel.status_flags.map(|f| format!("0x{f:04X}")).unwrap_or_else(|| "—".into()),
-            "mono",
-            None,
-        ),
-    );
-    append(&stats_card, &sg);
-    append(&wrap, &stats_card);
-    wrap
-}
-
-fn stat_tile(label: &str, value: &str, extra_cls: &str, tone: Option<&str>) -> Element {
-    let tile_cls = if extra_cls == "accent" { "stat-tile accent" } else { "stat-tile" };
-    let tile = el("div", tile_cls);
-    append(&tile, &text_el("span", "micro-label", label));
-    let mut cls = "stat-val".to_string();
-    if !extra_cls.is_empty() && extra_cls != "accent" {
-        cls.push(' ');
-        cls.push_str(extra_cls);
+    let mut bat_sub_parts: Vec<String> = Vec::new();
+    if let Some(v) = tel.voltage_v {
+        bat_sub_parts.push(format!("{v:.2} V"));
     }
-    if let Some(t) = tone {
-        cls.push(' ');
-        cls.push_str(t);
+    if let Some(a) = tel.current_a {
+        bat_sub_parts.push(format!("{a:.2} A"));
     }
-    append(&tile, &text_el("span", &cls, value));
-    tile
+    if let Some(w) = tel.power_w {
+        bat_sub_parts.push(format!("{w} W"));
+    }
+    let ttf_note = match tel.time_to_full_min {
+        Some(65535) | None => None,
+        Some(m) => Some(format!("{m} min to full")),
+    };
+    if let Some(t) = ttf_note {
+        bat_sub_parts.push(t);
+    }
+    let bat_sub_str = if bat_sub_parts.is_empty() {
+        "No BMS data".to_string()
+    } else {
+        bat_sub_parts.join("  ·  ")
+    };
+    append(&bat_card, &text_el("span", "kpi-sub", &bat_sub_str));
+    append(&kpi_col, &bat_card);
+
+    let pair = el("div", "kpi-pair-row");
+
+    let range_card = el("section", "kpi-card");
+    append(&range_card, &text_el("span", "kpi-label", "Remaining mileage"));
+    append(&range_card, &text_el("span", "kpi-value", &fmt_dist(tel.range_km, 1)));
+    append(&pair, &range_card);
+
+    let temp_card = el("section", "kpi-card");
+    append(&temp_card, &text_el("span", "kpi-label", "Temperature"));
+    append(&temp_card, &text_el("span", "kpi-value", &fmt_temp(tel.body_temp_c)));
+    append(&pair, &temp_card);
+
+    append(&kpi_col, &pair);
+    append(&top_grid, &kpi_col);
+    append(&cluster, &top_grid);
+
+    // 3. Compact secondary strip (only important remaining info)
+    let strip = el("div", "dash-strip");
+    let (health_txt, health_tone) = match (tel.error_code, tel.warn_code) {
+        (Some(0), Some(0)) => ("Clear".into(), Some("ok")),
+        (Some(e), _) if e != 0 => (format!("Error {e}"), Some("err")),
+        (_, Some(w)) if w != 0 => (format!("Warn {w}"), Some("warn")),
+        _ => ("—".into(), None),
+    };
+    for (lbl, val, tone) in [
+        ("Odometer", fmt_dist(tel.odometer_km, 2), None),
+        ("Trip", fmt_dist(tel.trip_km, 2), None),
+        ("Trip time", tel.trip_time_s.map(fmt_duration).unwrap_or_else(|| "—".into()), None),
+        ("Cycles", tel.bms_cycles.map(|v| v.to_string()).unwrap_or_else(|| "—".into()), None),
+        ("Faults", health_txt, health_tone),
+    ] {
+        let tile = el("div", "strip-tile");
+        append(&tile, &text_el("span", "micro-label", lbl));
+        let cls = match tone {
+            Some(t) => format!("stat-val {t}"),
+            None => "stat-val".into(),
+        };
+        append(&tile, &text_el("span", &cls, &val));
+        append(&strip, &tile);
+    }
+    append(&cluster, &strip);
+    cluster
 }
 
 fn fmt_duration(secs: u16) -> String {
@@ -3171,34 +4121,34 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     let inner = el("div", "footer-inner");
 
     let left = el("div", "footer-left");
-    append(&left, &text_el("span", "", "© 2026 NBDTools"));
-    append(&left, &text_el("span", "footer-sep", "|"));
-    append(&left, &text_el("span", "footer-meta", &format!("build {BUILD_VERSION}")));
-    append(&left, &text_el("span", "footer-sep", "|"));
+    append(&left, &text_el("span", "footer-brand", "© 2026 NBDTools"));
+    append(&left, &text_el("span", "footer-sep", "·"));
+    append(&left, &text_el("span", "footer-meta", &format!("v{BUILD_VERSION}")));
+    append(&left, &text_el("span", "footer-sep", "·"));
 
     let p_root = root.clone();
     let p_state = Rc::clone(state);
     append(
         &left,
-        &button("Privacy Policy", "btn-text", move || {
+        &button("Privacy", "btn-text", move || {
             if !matches!(p_state.borrow().screen, Screen::Busy { .. } | Screen::Privacy) {
                 navigate(&p_root, &p_state, Screen::Privacy);
             }
         }),
     );
-    append(&left, &text_el("span", "footer-sep", "|"));
+    append(&left, &text_el("span", "footer-sep", "·"));
 
     let l_root = root.clone();
     let l_state = Rc::clone(state);
     append(
         &left,
-        &button("Open Source Licenses", "btn-text", move || {
+        &button("Licenses", "btn-text", move || {
             if !matches!(l_state.borrow().screen, Screen::Busy { .. } | Screen::Licenses) {
                 navigate(&l_root, &l_state, Screen::Licenses);
             }
         }),
     );
-    append(&left, &text_el("span", "footer-sep", "|"));
+    append(&left, &text_el("span", "footer-sep", "·"));
 
     let dm_root = root.clone();
     let dm_state = Rc::clone(state);
@@ -3230,7 +4180,7 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
             }
         }),
     );
-    append(&left, &text_el("span", "footer-sep", "|"));
+    append(&left, &text_el("span", "footer-sep", "·"));
 
     let s_root = root.clone();
     let s_state = Rc::clone(state);
@@ -3242,7 +4192,7 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
             }
         }),
     );
-    append(&left, &text_el("span", "footer-sep", "|"));
+    append(&left, &text_el("span", "footer-sep", "·"));
 
     let d_root = root.clone();
     let d_state = Rc::clone(state);
@@ -3269,7 +4219,7 @@ fn render_footer(root: &Element, state: &Rc<RefCell<AppState>>) -> Element {
     let _ = gh.set_attribute("rel", "noopener noreferrer");
     gh.set_text_content(Some("GitHub"));
     append(&right, &gh);
-    append(&right, &text_el("span", "footer-sep", "|"));
+    append(&right, &text_el("span", "footer-sep", "·"));
     let dc = el("a", "footer-link");
     let _ = dc.set_attribute("href", DISCORD_URL);
     let _ = dc.set_attribute("target", "_blank");

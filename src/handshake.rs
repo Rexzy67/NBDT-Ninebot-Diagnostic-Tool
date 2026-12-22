@@ -23,15 +23,18 @@
 use std::future::Future;
 
 use crate::boards::{match_model_by_sn, BoardRoles};
-use crate::crypto::{bytes_to_hex_space, generate_password, NbCrypto, FW_DATA};
+use crate::crypto::{bytes_to_hex, bytes_to_hex_space, generate_password, NbCrypto, FW_DATA};
 use crate::model::{
     DashboardData, ExtendedHardware, FirmwareVersions, HandshakeEvent, LogLevel,
     ScooterIdentification, Telemetry,
 };
 use crate::protocol::{
-    self, build_auth, build_pre_comm, build_set_pwd, decode_ascii, parse_frame, parse_i16_le,
-    parse_u16_le, parse_u32_le, ParsedFrame, ProtocolGen, CMD_AUTH, CMD_PRE_COMM, CMD_READ_RESP,
-    CMD_SET_PWD, SYNC1, SYNC2_GEN2, SYNC2_GEN3,
+    self, build_auth, build_iap_begin, build_iap_reset, build_iap_verify, build_iap_write,
+    build_pre_comm, build_read, build_set_pwd, build_write_sn, decode_ascii, firmware_sum32,
+    iap_error_label, parse_frame, parse_i16_le, parse_u16_le, parse_u32_le, ParsedFrame,
+    ProtocolGen, CMD_AUTH, CMD_IAP_ACK, CMD_IAP_BEGIN, CMD_IAP_VERIFY,
+    CMD_IAP_WRITE, CMD_PRE_COMM, CMD_READ_RESP, CMD_SET_PWD, CMD_WRITE_RESP, SYNC1, SYNC2_GEN2,
+    SYNC2_GEN3,
 };
 
 // ---------------------------------------------------------------------------
@@ -1580,7 +1583,7 @@ where
     })
 }
 
-/// Read extended X3 VCU (`0x16`) feature and display registers verified against Max G3 captures.
+/// Read extended X3 VCU (`0x16`) feature/display registers and probe hardware CPU UIDs (`0xDA`).
 /// All reads are non-fatal: unsupported registers return `None` while preserving successful values.
 pub async fn read_extended_hardware<T, F>(
     transport: &mut T,
@@ -1593,11 +1596,37 @@ where
     T: Transport,
     F: FnMut(HandshakeEvent),
 {
-    const TOTAL: usize = 10;
+    const TOTAL: usize = 12;
     let mut step = 0usize;
     let mut tick = |field: &'static str, on_event: &mut F| {
         step += 1;
         on_event(HandshakeEvent::ReadProgress { field, done: step, total: TOTAL });
+    };
+
+    tick("VCU UID (0xDA)", on_event);
+    let vcu_uid_raw =
+        read_register_bytes(transport, crypto, protocol::read_vcu_cpu_id(roles, gen), 4, "VCU UID", on_event)
+            .await?;
+    let vcu_uid = vcu_uid_raw
+        .filter(|b| b.iter().any(|&x| x != 0))
+        .map(|b| bytes_to_hex(&b).to_ascii_uppercase());
+
+    tick("MCU UID (0xDA)", on_event);
+    let mcu_uid_raw =
+        read_register_bytes(transport, crypto, protocol::read_mcu_cpu_id(roles, gen), 4, "MCU UID", on_event)
+            .await?;
+    let mcu_uid = mcu_uid_raw
+        .filter(|b| b.iter().any(|&x| x != 0))
+        .map(|b| bytes_to_hex(&b).to_ascii_uppercase());
+
+    let uid_source = if vcu_uid.is_some() || mcu_uid.is_some() {
+        Some("BLE rCPUId (0xDA)".into())
+    } else {
+        on_event(HandshakeEvent::Log {
+            level: LogLevel::Warn,
+            msg: "rCPUId (0xDA) returned no data — this board firmware may restrict UID reads over BLE.".into(),
+        });
+        None
     };
 
     tick("rFunDisplayBool (0x1B)", on_event);
@@ -1621,9 +1650,14 @@ where
     tick("rFunDisplayBool5 (0x33)", on_event);
     let fun_display_bool5 = read_u16(transport, crypto, protocol::read_fun_display_bool5(roles, gen), "FUN_D5", on_event).await?;
 
+    let transport_cipher = match gen {
+        ProtocolGen::Gen2 => "Encryption2 (AES-128 CTR + CBC-MAC)",
+        ProtocolGen::Gen3 => "Encryption2 Gen3 (0x5A 0xB5)",
+    };
+
     on_event(HandshakeEvent::Log {
         level: LogLevel::Ok,
-        msg: "Extended hardware feature registers read complete.".into(),
+        msg: "Extended hardware details & UID probe complete.".into(),
     });
 
     Ok(ExtendedHardware {
@@ -1637,6 +1671,230 @@ where
         fun_display_bool3,
         fun_display_bool4,
         fun_display_bool5,
-        ..ExtendedHardware::default()
+        // X3 AT32 platform metadata matching ScooterHacking's board definition.
+        cipher: Some("tea".into()),
+        transport_cipher: Some(transport_cipher.into()),
+        has_unique_encryption: Some(true),
+        // Only true when confirmed via SHFW marker (6366772E7368 = "cfw.sh").
+        flashing_unrestricted: None,
+        vcu_uid,
+        mcu_uid,
+        random_register: None,
+        uid_source,
+        captured_at: None,
     })
+}
+
+/// Read-only probe for any board/register pair (used by the Hardware details diagnostic tool).
+pub async fn probe_register<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    board: u8,
+    reg: u8,
+    read_len: u8,
+    gen: ProtocolGen,
+    on_event: &mut F,
+) -> Result<Option<Vec<u8>>, HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    let frame = build_read(board, reg, read_len.max(1).min(32), gen);
+    let parsed = send_and_recv_frame(transport, crypto, &frame, 2000, "PROBE", on_event).await?;
+    Ok(parsed
+        .filter(|p| p.cmd == CMD_READ_RESP)
+        .map(|p| p.data))
+}
+
+/// Attempt to change the scooter's 14-byte serial number (region prefix) via `CMD_WRITE` to `VCU:0x10`
+/// and immediately read it back to verify whether the scooter accepted or blocked the write.
+pub async fn change_region_serial<T, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    roles: &BoardRoles,
+    gen: ProtocolGen,
+    new_sn: &str,
+    on_event: &mut F,
+) -> Result<(bool, String), HandshakeError>
+where
+    T: Transport,
+    F: FnMut(HandshakeEvent),
+{
+    let sn_clean = new_sn.trim().to_ascii_uppercase();
+    if sn_clean.len() != 14 || !sn_clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(HandshakeError::InvalidPreComm(
+            "Serial number must be exactly 14 alphanumeric ASCII characters.".into(),
+        ));
+    }
+
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Warn,
+        msg: format!("TX SN WRITE (VCU 0x{:02X}:0x10): attempting {sn_clean}", roles.vcu),
+    });
+
+    let write_frame = build_write_sn(roles, sn_clean.as_bytes(), gen);
+    let resp = send_and_recv_frame(transport, crypto, &write_frame, 2500, "SET_SN", on_event).await?;
+    let acked = resp.as_ref().is_some_and(|p| p.cmd == CMD_WRITE_RESP && p.index != 0);
+
+    transport.sleep_ms(180).await;
+
+    let readback_raw =
+        read_register_bytes(transport, crypto, protocol::read_sn(roles, gen), 4, "SN_CHK", on_event)
+            .await?;
+    let readback = readback_raw
+        .as_deref()
+        .map(decode_ascii)
+        .unwrap_or_default();
+
+    let accepted = acked || readback.eq_ignore_ascii_case(&sn_clean);
+    if accepted {
+        on_event(HandshakeEvent::Log {
+            level: LogLevel::Ok,
+            msg: format!("Region SN write verified: readback='{readback}'"),
+        });
+    } else {
+        on_event(HandshakeEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!("Region SN write blocked/rejected by scooter (readback='{readback}'). Stock X3 firmware usually requires ST-Link."),
+        });
+    }
+    Ok((accepted, readback))
+}
+
+/// Progress snapshot emitted during IAP firmware flashing.
+#[derive(Clone, Debug)]
+pub struct FlashProgress {
+    pub stage: &'static str,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Execute the Ninebot IAP flashing sequence (`0x07` begin -> `0x08` write blocks -> `0x09` verify -> `0x0A` reset).
+/// Stops immediately on any MAC failure, timeout, cancellation, or bootloader error code (`0x06`–`0x0A`).
+pub async fn flash_firmware_iap<T, P, F>(
+    transport: &mut T,
+    crypto: &mut NbCrypto,
+    target: u8,
+    fw_bytes: &[u8],
+    gen: ProtocolGen,
+    cancel_requested: &std::cell::Cell<bool>,
+    on_progress: &mut P,
+    on_event: &mut F,
+) -> Result<(), String>
+where
+    T: Transport,
+    P: FnMut(FlashProgress),
+    F: FnMut(HandshakeEvent),
+{
+    if fw_bytes.is_empty() {
+        return Err("Firmware binary is empty.".into());
+    }
+    const BLOCK_SIZE: usize = 128;
+    let total_blocks = (fw_bytes.len() + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+    // 1. IAP Begin (0x07)
+    on_progress(FlashProgress { stage: "begin", done: 0, total: total_blocks });
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "IAP BEGIN (target=0x{target:02X}, size={}B, blocks={total_blocks})",
+            fw_bytes.len()
+        ),
+    });
+    let begin_frame = build_iap_begin(target, fw_bytes.len() as u32, gen);
+    let begin_resp = send_and_recv_frame(transport, crypto, &begin_frame, 4000, "IAP_BEG", on_event)
+        .await
+        .map_err(|e| format!("IAP begin transport error: {e}"))?;
+    match begin_resp {
+        Some(p) if (p.cmd == CMD_IAP_BEGIN || p.cmd == CMD_IAP_ACK) && p.index == 0 => {}
+        Some(p) if (p.cmd == CMD_IAP_BEGIN || p.cmd == CMD_IAP_ACK) => {
+            return Err(format!(
+                "Bootloader rejected IAP begin (code=0x{:02X}: {}). Stock X3 firmware blocks unsigned BLE flashing.",
+                p.index,
+                iap_error_label(p.index)
+            ));
+        }
+        Some(p) => {
+            return Err(format!(
+                "Unexpected reply to IAP begin (cmd=0x{:02X}, idx=0x{:02X}). No flash bytes were written.",
+                p.cmd, p.index
+            ));
+        }
+        None => {
+            return Err(
+                "No valid response to IAP begin (0x07). Target may not accept BLE IAP updates. No flash bytes were written."
+                    .into(),
+            );
+        }
+    }
+
+    // 2. IAP Write Blocks (0x08)
+    for (i, chunk) in fw_bytes.chunks(BLOCK_SIZE).enumerate() {
+        if cancel_requested.get() {
+            return Err("Flash canceled by user during block transfer.".into());
+        }
+        let blk_frame = build_iap_write(target, (i & 0xff) as u8, chunk, gen);
+        let resp = send_and_recv_frame(transport, crypto, &blk_frame, 3500, "IAP_WR", on_event)
+            .await
+            .map_err(|e| format!("Transport error at block {}/{total_blocks}: {e}", i + 1))?;
+        match resp {
+            Some(p) if (p.cmd == CMD_IAP_WRITE || p.cmd == CMD_IAP_ACK) && p.index == 0 => {}
+            Some(p) if p.cmd == CMD_IAP_WRITE || p.cmd == CMD_IAP_ACK => {
+                return Err(format!(
+                    "Bootloader error at block {}/{total_blocks} (code=0x{:02X}: {})",
+                    i + 1,
+                    p.index,
+                    iap_error_label(p.index)
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "No acknowledgment received for block {}/{total_blocks}.",
+                    i + 1
+                ));
+            }
+        }
+        on_progress(FlashProgress {
+            stage: "transfer",
+            done: i + 1,
+            total: total_blocks,
+        });
+    }
+
+    // 3. IAP Verify (0x09)
+    on_progress(FlashProgress {
+        stage: "verify",
+        done: total_blocks,
+        total: total_blocks,
+    });
+    let sum = firmware_sum32(fw_bytes);
+    let verify_frame = build_iap_verify(target, sum, gen);
+    let vresp = send_and_recv_frame(transport, crypto, &verify_frame, 5000, "IAP_VER", on_event)
+        .await
+        .map_err(|e| format!("Transport error during verify: {e}"))?;
+    match vresp {
+        Some(p) if (p.cmd == CMD_IAP_VERIFY || p.cmd == CMD_IAP_ACK) && p.index == 0 => {}
+        Some(p) => {
+            return Err(format!(
+                "Verification failed (code=0x{:02X}: {})",
+                p.index,
+                iap_error_label(p.index)
+            ));
+        }
+        None => return Err("No response received for IAP verify (0x09).".into()),
+    }
+
+    // 4. IAP Reset (0x0A)
+    on_progress(FlashProgress {
+        stage: "reset",
+        done: total_blocks,
+        total: total_blocks,
+    });
+    let reset_frame = build_iap_reset(target, gen);
+    let _ = send_and_recv_frame(transport, crypto, &reset_frame, 2000, "IAP_RST", on_event).await;
+    on_event(HandshakeEvent::Log {
+        level: LogLevel::Ok,
+        msg: "IAP sequence completed and reset command sent.".into(),
+    });
+    Ok(())
 }

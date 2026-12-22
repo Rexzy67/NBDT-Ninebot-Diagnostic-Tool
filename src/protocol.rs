@@ -19,6 +19,16 @@ pub const CMD_PRE_COMM: u8 = 0x5b;
 pub const CMD_SET_PWD: u8 = 0x5c;
 pub const CMD_AUTH: u8 = 0x5d;
 
+// IAP (firmware flashing) commands
+pub const CMD_IAP_BEGIN: u8 = 0x07;
+pub const CMD_IAP_WRITE: u8 = 0x08;
+pub const CMD_IAP_VERIFY: u8 = 0x09;
+pub const CMD_IAP_RESET: u8 = 0x0a;
+pub const CMD_IAP_ACK: u8 = 0x0b;
+
+// Common CPU / Hardware UID register (documented in segway-ninebot-ble as rCPUId = 218)
+pub const REG_CPU_ID: u8 = 0xda;
+
 // X3 VCU registers (BOARD_VCU = 0x16)
 pub const REG_SN: u8 = 0x10;
 pub const REG_ECU_VERSION: u8 = 0x17;
@@ -205,6 +215,52 @@ pub fn read_fun_display_bool2(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build
 pub fn read_fun_display_bool3(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL3, 2, g) }
 pub fn read_fun_display_bool4(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL4, 2, g) }
 pub fn read_fun_display_bool5(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_FUN_DISPLAY_BOOL5, 2, g) }
+pub fn read_vcu_cpu_id(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.vcu, REG_CPU_ID, 12, g) }
+pub fn read_mcu_cpu_id(r: &BoardRoles, g: ProtocolGen) -> Vec<u8> { build_read(r.mcu, REG_CPU_ID, 12, g) }
+
+// Serial / Region write (VCU:0x10, 14-byte ASCII SN)
+pub fn build_write_sn(r: &BoardRoles, sn_14: &[u8], g: ProtocolGen) -> Vec<u8> {
+    let mut payload = vec![0u8; 14];
+    let n = sn_14.len().min(14);
+    payload[..n].copy_from_slice(&sn_14[..n]);
+    build_frame(r.vcu, CMD_WRITE, REG_SN, &payload, g)
+}
+
+// IAP firmware flashing frame builders
+pub fn build_iap_begin(target: u8, firmware_len: u32, g: ProtocolGen) -> Vec<u8> {
+    let bytes = firmware_len.to_le_bytes();
+    build_frame(target, CMD_IAP_BEGIN, 0x00, &bytes, g)
+}
+
+pub fn build_iap_write(target: u8, block_idx: u8, chunk: &[u8], g: ProtocolGen) -> Vec<u8> {
+    build_frame(target, CMD_IAP_WRITE, block_idx, chunk, g)
+}
+
+pub fn build_iap_verify(target: u8, checksum: u32, g: ProtocolGen) -> Vec<u8> {
+    let bytes = checksum.to_le_bytes();
+    build_frame(target, CMD_IAP_VERIFY, 0x00, &bytes, g)
+}
+
+pub fn build_iap_reset(target: u8, g: ProtocolGen) -> Vec<u8> {
+    build_frame(target, CMD_IAP_RESET, 0x00, &[], g)
+}
+
+pub fn iap_error_label(code: u8) -> &'static str {
+    match code {
+        0x00 => "OK",
+        0x06 => "IAP_BUSY (flash busy erasing/writing)",
+        0x07 => "IAP_FORM (packet format / alignment error)",
+        0x08 => "IAP_CRC (checksum mismatch)",
+        0x09 => "IAP_RESET (sequence error / bootloader aborted)",
+        0x0a => "IAP_BOUNDS (address overflow or restricted target)",
+        _ => "IAP_REJECTED (bootloader declined command)",
+    }
+}
+
+/// Simple 32-bit additive checksum used for IAP verification framing.
+pub fn firmware_sum32(data: &[u8]) -> u32 {
+    data.iter().fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+}
 
 pub fn fmt_version(v: Option<u16>) -> String {
     match v {

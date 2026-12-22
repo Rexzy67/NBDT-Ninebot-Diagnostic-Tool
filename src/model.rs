@@ -59,13 +59,15 @@ pub struct ExtendedHardware {
     pub fun_display_bool3: Option<u16>, // 0x31
     pub fun_display_bool4: Option<u16>, // 0x32
     pub fun_display_bool5: Option<u16>, // 0x33
-    // Security / SWD-level metadata (not exposed by standard BLE reads unless documented)
+    // Hardware / security metadata (probed via 0xDA where supported; inferred flags labeled explicitly)
     pub cipher: Option<String>,
+    pub transport_cipher: Option<String>,
     pub has_unique_encryption: Option<bool>,
     pub flashing_unrestricted: Option<bool>,
     pub vcu_uid: Option<String>,
     pub mcu_uid: Option<String>,
     pub random_register: Option<String>,
+    pub uid_source: Option<String>,
     pub captured_at: Option<String>,
 }
 
