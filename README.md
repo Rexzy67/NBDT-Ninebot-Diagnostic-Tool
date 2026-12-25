@@ -6,7 +6,6 @@
 
 > [!CAUTION]
 > **Disclaimer:** NBDT is under active development. Use diagnostic and configuration features responsibly and verify local laws and safety guidelines before modifying any electric scooter. The developers assume no responsibility for hardware damage, voided warranties, or legal issues resulting from the use of this software.
-
 ## Overview
 
 **NBDT (Ninebot Diagnostic Tool)**, branded as **NBDTools**, is an open-source browser-based utility for diagnosing, inspecting, and troubleshooting **Segway-Ninebot X3 generation** electric scooters over Bluetooth Low Energy (BLE).
